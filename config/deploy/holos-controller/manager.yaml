@@ -1,10 +1,8 @@
 # The holos-controller Namespace is NOT defined here: it is owned centrally by
-# the platform's namespace registry (holos/namespaces.cue), per the component
-# guidelines that forbid a component creating its own namespace. The
-# config/default kustomization sets `namespace: holos-controller` so every
-# namespaced resource (this Deployment and the metrics Service) targets it
-# without this tree duplicating the Namespace object — which is why neither the
-# Deployment nor the Service pins `namespace` here.
+# the platform's namespace registry (holos/namespaces.cue). The
+# config/deploy/holos-controller kustomization sets `namespace: holos-controller`
+# so every namespaced resource targets it without this tree duplicating the
+# Namespace object.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -30,8 +28,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: manager
-          # The image is replaced by the config/manager kustomization images
-          # transformer (controller -> quay.holos.internal/holos/holos-controller).
+          # The image is replaced by the config/deploy/holos-controller
+          # kustomization images transformer.
           image: controller:dev
           imagePullPolicy: Always
           args:
