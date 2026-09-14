@@ -19,10 +19,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	keycloakv1alpha1 "github.com/holos-run/holos-substrate/api/keycloak/v1alpha1"
-	ctrlshared "github.com/holos-run/holos-substrate/internal/controller/shared"
-	"github.com/holos-run/holos-substrate/internal/keycloak"
-	"github.com/holos-run/holos-substrate/internal/referencegrant"
+	keycloakv1alpha1 "github.com/holos-run/aavis-ops/api/keycloak/v1alpha1"
+	ctrlshared "github.com/holos-run/aavis-ops/internal/controller/shared"
+	"github.com/holos-run/aavis-ops/internal/keycloak"
+	"github.com/holos-run/aavis-ops/internal/referencegrant"
 )
 
 // clientFinalizer guards Keycloak-side cleanup of a Client: while

@@ -18,9 +18,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	quayv1alpha1 "github.com/holos-run/holos-substrate/api/quay/v1alpha1"
-	ctrlshared "github.com/holos-run/holos-substrate/internal/controller/shared"
-	"github.com/holos-run/holos-substrate/internal/quay"
+	quayv1alpha1 "github.com/holos-run/aavis-ops/api/quay/v1alpha1"
+	ctrlshared "github.com/holos-run/aavis-ops/internal/controller/shared"
+	"github.com/holos-run/aavis-ops/internal/quay"
 )
 
 // organizationFinalizer guards Quay-side cleanup: while it is present, deleting
