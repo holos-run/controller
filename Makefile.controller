@@ -7,10 +7,16 @@
 # and kustomize are pinned and installed under bin/, the standard kubebuilder
 # convention, so generation is reproducible without a system-wide install.
 
-# Container image coordinates for the controller. Defaults target the local k3d
-# in-cluster registry so a pushed image is pullable by the cluster (see
-# docs/local-cluster.md).
-CONTROLLER_IMAGE_REPO ?= quay.holos.internal/holos/holos-controller
+# Container image coordinates for the controller. The default repository is the
+# GHCR container package this repository publishes (.github/workflows/images.yaml).
+# The in-cluster Quay does NOT host the platform's own manager image: a
+# controller that manages the registry cannot pull its own image from that
+# registry on a fresh cluster. `make controller-docker-push` and
+# `make controller-docker-buildx` therefore push to ghcr.io and need a
+# `docker login ghcr.io` with write on the package; the Images workflow is the
+# ordinary publish path and these targets are the local equivalent. Override
+# CONTROLLER_IMAGE_REPO to push a development build elsewhere.
+CONTROLLER_IMAGE_REPO ?= ghcr.io/holos-run/holos-controller
 CONTROLLER_IMAGE_TAG  ?= dev
 CONTROLLER_IMAGE      ?= $(CONTROLLER_IMAGE_REPO):$(CONTROLLER_IMAGE_TAG)
 CONTROLLER_PLATFORM   ?= linux/arm64

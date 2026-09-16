@@ -7,7 +7,13 @@ resources:
   - rbac
   - manager.yaml
   - metrics_service.yaml
+# The image transformer is the DEVELOPMENT default: the :dev tag a local
+# `make controller-docker-push` produces in the GHCR package this repository
+# publishes. The in-cluster Quay does not host the controller's own image.
+# The BOOTSTRAP pin is a digest and lives in scripts/apply-holos-controller,
+# which passes it as CONTROLLER_IMAGE so `make controller-deploy` substitutes it
+# here at deploy time; scripts/check-published-images verifies that digest.
 images:
   - name: controller
-    newName: quay.holos.internal/holos/holos-controller
+    newName: ghcr.io/holos-run/holos-controller
     newTag: dev
