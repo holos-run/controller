@@ -53,7 +53,6 @@ const (
 	opListGroupClientRoles  = "list_group_client_roles"
 	opAssignClientRole      = "assign_client_role"
 	opRemoveClientRole      = "remove_client_role"
-	opCreateGroupResource   = "create_group_resource"
 	opCreateGroupPolicy     = "create_group_policy"
 	opCreateScopePermission = "create_scope_permission"
 	opFindAuthz             = "find_authz"

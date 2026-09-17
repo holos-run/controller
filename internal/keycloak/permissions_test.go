@@ -8,33 +8,47 @@ import (
 
 const authzBase = adminPathPrefix + "/realms/holos/clients/perm-uuid/authz/resource-server"
 
-func TestCreateGroupResource(t *testing.T) {
-	// The authz resource endpoint returns 201 with the ResourceRepresentation
-	// (carrying _id) in the BODY, not a Location header; the helper must read it
-	// from the body.
+func TestCreateScopePermissionSendsGroupResourceType(t *testing.T) {
+	// The role group is delegated by naming its own group UUID under resourceType
+	// Groups; Keycloak then creates the per-group authorization resource itself.
+	// Posting that resource is not an option — the system-managed
+	// admin-permissions client rejects .../authz/resource-server/resource with a
+	// 400 for any body — so this shape is the contract, and the request must carry
+	// resourceType and the defaulted type "scope".
 	h := &recordingHandler{
-		t: t, wantMethod: http.MethodPost, wantPath: authzBase + "/resource",
+		t: t, wantMethod: http.MethodPost, wantPath: authzBase + "/permission/scope",
 		status:   http.StatusCreated,
-		respBody: `{"_id":"res-1","name":"/projects/my-project/roles/owner","type":"Groups"}`,
+		respBody: `{"id":"perm-1","name":"custodian-owner-manages-roles-owner","resourceType":"Groups"}`,
 	}
 	c, _ := newTestClient(t, h)
 
-	res := AuthzResource{
-		Name:   "/projects/my-project/roles/owner",
-		Scopes: []AuthzScope{{Name: ScopeManageMembers}, {Name: ScopeManageMembership}},
+	perm := ScopePermission{
+		Name:         "custodian-owner-manages-roles-owner",
+		ResourceType: "Groups",
+		Resources:    []string{"grp-owner-uuid"},
+		Scopes:       []string{ScopeManageMembers, ScopeManageMembership},
+		Policies:     []string{"pol-1"},
 	}
-	id, err := c.CreateGroupResource(context.Background(), "perm-uuid", res)
+	id, err := c.CreateScopePermission(context.Background(), "perm-uuid", perm)
 	if err != nil {
-		t.Fatalf("CreateGroupResource: %v", err)
+		t.Fatalf("CreateScopePermission: %v", err)
 	}
-	if id != "res-1" {
-		t.Errorf("id = %q, want res-1 (decoded from the body _id)", id)
+	if id != "perm-1" {
+		t.Errorf("id = %q, want perm-1", id)
 	}
-	if h.gotBody["type"] != "Groups" {
-		t.Errorf("type = %v, want defaulted Groups", h.gotBody["type"])
+	if h.gotBody["resourceType"] != "Groups" {
+		t.Errorf("resourceType = %v, want Groups", h.gotBody["resourceType"])
 	}
-	if h.gotBody["name"] != "/projects/my-project/roles/owner" {
-		t.Errorf("name = %v", h.gotBody["name"])
+	if h.gotBody["type"] != "scope" {
+		t.Errorf("type = %v, want defaulted scope", h.gotBody["type"])
+	}
+	resources, _ := h.gotBody["resources"].([]any)
+	if len(resources) != 1 || resources[0] != "grp-owner-uuid" {
+		t.Errorf("resources = %v, want [grp-owner-uuid] (the group's own UUID)", h.gotBody["resources"])
+	}
+	scopes, _ := h.gotBody["scopes"].([]any)
+	if len(scopes) != 2 || scopes[0] != ScopeManageMembers || scopes[1] != ScopeManageMembership {
+		t.Errorf("scopes = %v, want the two membership scopes by name", h.gotBody["scopes"])
 	}
 }
 
@@ -67,11 +81,16 @@ func TestCreateScopePermission(t *testing.T) {
 	}
 	c, _ := newTestClient(t, h)
 
+	// The shape the reconciler actually sends: the role group named by its own
+	// UUID under resourceType Groups, which is what makes Keycloak derive the
+	// per-group resource. A permission built without those two fields is rejected
+	// by the real admin-permissions client, so no test should model one.
 	perm := ScopePermission{
-		Name:      "custodian-owner-manages-roles-owner",
-		Resources: []string{"res-1"},
-		Scopes:    []string{ScopeManageMembers, ScopeManageMembership},
-		Policies:  []string{"pol-1"},
+		Name:         "custodian-owner-manages-roles-owner",
+		ResourceType: "Groups",
+		Resources:    []string{"4afc3cf3-ab26-49a4-bf3c-ae790c602051"},
+		Scopes:       []string{ScopeManageMembers, ScopeManageMembership},
+		Policies:     []string{"pol-1"},
 	}
 	id, err := c.CreateScopePermission(context.Background(), "perm-uuid", perm)
 	if err != nil {
@@ -82,6 +101,12 @@ func TestCreateScopePermission(t *testing.T) {
 	}
 	if h.gotBody["name"] != "custodian-owner-manages-roles-owner" {
 		t.Errorf("name = %v", h.gotBody["name"])
+	}
+	if h.gotBody["resourceType"] != "Groups" {
+		t.Errorf("resourceType = %v, want Groups", h.gotBody["resourceType"])
+	}
+	if h.gotBody["type"] != "scope" {
+		t.Errorf("type = %v, want defaulted scope", h.gotBody["type"])
 	}
 }
 

@@ -36,8 +36,10 @@ const groupFinalizer = "group.keycloak.holos.run/finalizer"
 // adminPermissionsClientID is the clientId of the realm-management client that
 // hosts Fine-Grained Admin Permissions v2 (FGAP v2) Authorization Services. The
 // group reconciler resolves it once via FindClientByClientID to program custodian
-// delegation as authorization objects (a group resource, a group policy, and a
-// scope permission) on it (ADR-20, "Custodian delegation — FGAP v2 group scope").
+// delegation as two authorization objects on it — a group policy naming the
+// custodian group, and a scope permission over the role group — while Keycloak
+// derives the backing per-group resource itself (ADR-20, "Custodian delegation —
+// FGAP v2 group scope").
 const adminPermissionsClientID = "admin-permissions"
 
 // GroupClient is the seam the Group reconciler drives Keycloak through.
@@ -85,16 +87,13 @@ type GroupClient interface {
 	// a role the group does not hold is idempotent on Keycloak's side.
 	RemoveClientRoleFromGroup(ctx context.Context, groupID, clientUUID string, role keycloak.ClientRole) error
 
-	// CreateGroupResource registers a group as an FGAP v2 permission resource on
-	// the admin-permissions client, returning its UUID. An already-existing
-	// resource reports keycloak.IsConflict.
-	CreateGroupResource(ctx context.Context, permClientUUID string, resource keycloak.AuthzResource) (string, error)
 	// CreateGroupPolicy creates an FGAP v2 group policy naming the custodian
 	// group(s), returning its UUID. An already-existing policy reports IsConflict.
 	CreateGroupPolicy(ctx context.Context, permClientUUID string, policy keycloak.GroupPolicy) (string, error)
 	// CreateScopePermission binds the manage-members/manage-membership scopes over
-	// the group resource to the custodian group policy, returning its UUID. An
-	// already-existing permission reports IsConflict.
+	// the role group named by UUID under resourceType Groups to the custodian
+	// group policy, returning its UUID. An already-existing permission reports
+	// IsConflict.
 	CreateScopePermission(ctx context.Context, permClientUUID string, permission keycloak.ScopePermission) (string, error)
 	// FindPolicyByName returns the UUID of the group policy with the exact name, or
 	// "" when none exists — used to recover a policy's id after a 409 create so it
@@ -652,11 +651,13 @@ func (r *GroupReconciler) resolveClientID(ctx context.Context, namespace string,
 const managedCustodianSep = "|"
 
 // configureCustodians reconciles FGAP v2 custodian delegation to the desired set
-// declared in spec.custodians. For each declared custodian it registers this group
-// as a permission resource on the admin-permissions client, creates a group policy
-// naming the custodian group, and binds the manage-members/manage-membership scopes
-// to that policy via a scope permission — so a custodian manages this group's
-// membership without realm-admin rights (ADR-20). It then prunes the delegation
+// declared in spec.custodians. For each declared custodian it creates a group
+// policy on the admin-permissions client naming the custodian group, and binds the
+// manage-members/manage-membership scopes over this group — named by its Keycloak
+// UUID under resourceType Groups, which is what makes Keycloak create the backing
+// authorization resource itself — to that policy via a scope permission, so a
+// custodian manages this group's membership without realm-admin rights (ADR-20).
+// It then prunes the delegation
 // (scope permission + group policy) for any custodian this CR previously managed
 // (recorded in status.managedCustodians) that is no longer desired, so a custodian
 // removed from the spec can no longer manage membership (the add-only gap).
@@ -705,19 +706,6 @@ func (r *GroupReconciler) configureCustodians(ctx context.Context, kc GroupClien
 
 	desired := map[string]bool{}
 	if len(group.Spec.Custodians) > 0 {
-		resourceID, err := kc.CreateGroupResource(ctx, permClient.ID, keycloak.AuthzResource{
-			Name:   group.Spec.Path,
-			Type:   "Groups",
-			Scopes: []keycloak.AuthzScope{{Name: keycloak.ScopeManageMembers}, {Name: keycloak.ScopeManageMembership}},
-		})
-		recordKeycloakAPI(opCreateGroupResource, ignoreConflict(err))
-		if err != nil && !keycloak.IsConflict(err) {
-			return mutated, fmt.Errorf("registering FGAP resource for Keycloak group %q: %w", group.Spec.Path, err)
-		}
-		if err == nil {
-			mutated = true
-		}
-
 		for _, custodian := range group.Spec.Custodians {
 			custodianGroup, err := kc.GetGroupByPath(ctx, custodian.Path)
 			recordKeycloakAPI(opGetGroupByPath, err)
@@ -746,11 +734,16 @@ func (r *GroupReconciler) configureCustodians(ctx context.Context, kc GroupClien
 			}
 
 			permName := fmt.Sprintf("holos:custodian-perm:%s:%s", group.Spec.Path, custodian.Path)
+			// The role group is named by its own UUID under resourceType Groups:
+			// Keycloak then creates the per-group authorization resource itself.
+			// Scope names are resolved server-side.
 			permID, permErr := kc.CreateScopePermission(ctx, permClient.ID, keycloak.ScopePermission{
-				Name:      permName,
-				Resources: []string{idOrName(resourceID, group.Spec.Path)},
-				Scopes:    []string{keycloak.ScopeManageMembers, keycloak.ScopeManageMembership},
-				Policies:  []string{idOrName(policyID, policyName)},
+				Name:         permName,
+				Type:         "scope",
+				ResourceType: "Groups",
+				Resources:    []string{groupID},
+				Scopes:       []string{keycloak.ScopeManageMembers, keycloak.ScopeManageMembership},
+				Policies:     []string{idOrName(policyID, policyName)},
 			})
 			recordKeycloakAPI(opCreateScopePermission, ignoreConflict(permErr))
 			if permErr != nil && !keycloak.IsConflict(permErr) {
@@ -855,8 +848,8 @@ func serializeManagedCustodians(managed map[string]managedCustodian) []string {
 }
 
 // idOrName returns the UUID when known, else the name (Keycloak's scope-permission
-// resources/policies fields accept either; on the conflict path the UUID is unknown
-// so the name is used).
+// policies field accepts either; on the conflict path the UUID is unknown so the
+// name is used).
 func idOrName(id, name string) string {
 	if id != "" {
 		return id
@@ -950,8 +943,8 @@ func (r *GroupReconciler) reconcileDelete(ctx context.Context, logger logr.Logge
 
 	kc := r.NewClient(cred, instance.Spec.URL, instance.Spec.Realm, instance.Spec.CABundle)
 
-	// The FGAP custodian delegation (resource/policy/permission) lives on the
-	// admin-permissions client, NOT on the role group, so deleting the role group
+	// The FGAP custodian delegation (the group policy and the scope permission)
+	// lives on the admin-permissions client, NOT on the role group, so deleting it
 	// does NOT cascade it. Prune the controller-added custodian delegation FIRST, on
 	// every delete path (created, adopted, gone, or replaced), so it never leaks —
 	// it is keyed by deterministic name + stored id, independent of the role group's

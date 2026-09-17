@@ -45,13 +45,18 @@ type fakeClient struct {
 	// assigned, so a test asserts conferral happened.
 	roleAssignments map[string]bool
 
-	// fgapResources/fgapPolicies/fgapPermissions record the custodian-delegation
-	// objects created on the admin-permissions client, so a test asserts the FGAP v2
-	// wiring ran.
-	fgapResources   []string
+	// fgapPolicies/fgapPermissions record the two custodian-delegation objects
+	// created on the admin-permissions client, so a test asserts the FGAP v2 wiring
+	// ran. There is deliberately no resource recorder: the per-group authorization
+	// resource is Keycloak's to create, and the real admin-permissions client
+	// rejects a resource POST outright, so CreateScopePermission below models that
+	// contract instead of a third create.
 	fgapPolicies    []string
 	fgapPermissions []string
-	fgapDeletes     []string
+	// fgapPermissionTargets records, per permission name, the group UUIDs the
+	// permission was scoped to, so a test asserts it named the role group itself.
+	fgapPermissionTargets map[string][]string
+	fgapDeletes           []string
 
 	// groupGetNotFoundOnce, when an entry is true for a normalized path, makes the
 	// next GetGroupByPath for that path report NotFound exactly once (then the entry
@@ -147,6 +152,8 @@ func newFakeClient(existingGroups ...string) *fakeClient {
 		createdClientAttrs:   map[string]map[string]string{},
 		lastUpdateFields:     map[string]keycloak.ClientFields{},
 		clientDescriptions:   map[string]string{},
+
+		fgapPermissionTargets: map[string][]string{},
 	}
 	for _, p := range existingGroups {
 		f.addGroup(p)
@@ -309,14 +316,6 @@ func (f *fakeClient) RemoveClientRoleFromGroup(ctx context.Context, groupID, cli
 	return nil
 }
 
-func (f *fakeClient) CreateGroupResource(ctx context.Context, permClientUUID string, resource keycloak.AuthzResource) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.record("FGAPResource:" + resource.Name)
-	f.fgapResources = append(f.fgapResources, resource.Name)
-	return "res-" + resource.Name, nil
-}
-
 func (f *fakeClient) CreateGroupPolicy(ctx context.Context, permClientUUID string, policy keycloak.GroupPolicy) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -325,12 +324,44 @@ func (f *fakeClient) CreateGroupPolicy(ctx context.Context, permClientUUID strin
 	return "pol-" + policy.Name, nil
 }
 
+// CreateScopePermission models the FGAP v2 contract the live admin-permissions
+// client enforces: the permission must declare resourceType Groups and name its
+// target groups by their own Keycloak UUIDs, because Keycloak creates the backing
+// authorization resource and refuses a resource POST from this client. A
+// permission of any other shape is rejected the way Keycloak rejects it, so the
+// pre-FGAP-v2 shape cannot come back unnoticed.
 func (f *fakeClient) CreateScopePermission(ctx context.Context, permClientUUID string, permission keycloak.ScopePermission) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("FGAPPermission:" + permission.Name)
+	if permission.ResourceType != "Groups" {
+		return "", &keycloak.APIError{
+			StatusCode: http.StatusBadRequest, Method: http.MethodPost, Path: "permission/scope",
+			Message: "resourceType must be Groups, got " + strconv.Quote(permission.ResourceType),
+		}
+	}
+	for _, resource := range permission.Resources {
+		if !f.groupIDExists(resource) {
+			return "", &keycloak.APIError{
+				StatusCode: http.StatusBadRequest, Method: http.MethodPost, Path: "permission/scope",
+				Message: "resource " + strconv.Quote(resource) + " is not a known group UUID",
+			}
+		}
+	}
 	f.fgapPermissions = append(f.fgapPermissions, permission.Name)
+	f.fgapPermissionTargets[permission.Name] = append([]string(nil), permission.Resources...)
 	return "perm-" + permission.Name, nil
+}
+
+// groupIDExists reports whether id is a synthetic UUID of a group the fake holds.
+// Callers hold f.mu.
+func (f *fakeClient) groupIDExists(id string) bool {
+	for _, got := range f.groups {
+		if got == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *fakeClient) FindPolicyByName(ctx context.Context, permClientUUID, name string) (string, error) {

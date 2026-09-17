@@ -116,8 +116,16 @@ func TestGroupReconcileCreate(t *testing.T) {
 		// grp-1 is the seeded custodian; grp-2 is the role group created here.
 		t.Errorf("client role was not conferred; calls = %v", fake.calls)
 	}
-	if len(fake.fgapResources) == 0 || len(fake.fgapPolicies) == 0 || len(fake.fgapPermissions) == 0 {
-		t.Errorf("custodian FGAP wiring incomplete: resources=%v policies=%v perms=%v", fake.fgapResources, fake.fgapPolicies, fake.fgapPermissions)
+	if len(fake.fgapPolicies) == 0 || len(fake.fgapPermissions) == 0 {
+		t.Errorf("custodian FGAP wiring incomplete: policies=%v perms=%v", fake.fgapPolicies, fake.fgapPermissions)
+	}
+	// The scope permission must name the role group by its own UUID (grp-2; grp-1
+	// is the seeded custodian) under resourceType Groups — the FGAP v2 shape the
+	// admin-permissions client accepts. The fake rejects any other shape, so this
+	// also pins which group was delegated, not merely that a permission was made.
+	permName := "holos:custodian-perm:projects/my-project/roles/owner:projects/my-project/custodians/owner"
+	if got := fake.fgapPermissionTargets[permName]; len(got) != 1 || got[0] != "grp-2" {
+		t.Errorf("scope permission %q targets = %v, want [grp-2] (the role group's UUID)", permName, got)
 	}
 	if got.Status.LastValidatedTime == nil {
 		t.Errorf("lastValidatedTime not set on successful reconcile")

@@ -13,14 +13,23 @@ import (
 // (ADR-20, "Custodian delegation — FGAP v2 group scope").
 //
 // FGAP v2 is built on Keycloak's Authorization Services hosted by a realm
-// management client (the "admin-permissions" client). The reconciler programs
-// the delegation as authorization objects on that client: a group resource for
-// the role group, a group policy naming the custodian group, and a
-// scope-permission binding the manage-members/manage-membership scopes to that
-// policy. This file is the thin REST seam over those endpoints; the controller
-// (ADR-20 Phase 4) sequences them. It exists because the design uses native
-// delegation (custodianDelegation: fgap-v2 is the default); the controller-layer
-// alternative needs none of it.
+// management client (the "admin-permissions" client). The delegation is exactly
+// two authorization objects on that client: a group policy naming the custodian
+// group, and a scope permission that binds the manage-members/manage-membership
+// scopes over the role group — named by its Keycloak UUID in Resources, under
+// ResourceType "Groups" — to that policy. This file is the thin REST seam over
+// those endpoints; the controller (ADR-20 Phase 4) sequences them. It exists
+// because the design uses native delegation (custodianDelegation: fgap-v2 is the
+// default); the controller-layer alternative needs none of it.
+//
+// Maintainer's note: the per-group authorization *resource* is created by
+// Keycloak itself when the scope permission names the group under a
+// ResourceType, and MUST NOT be POSTed by this client. The
+// admin-permissions client is system-managed and its resource set is fixed at
+// the four type-level resources (Clients, Groups, Roles, Users); a POST to
+// .../authz/resource-server/resource against it is rejected with 400
+// {"error":"unknown_error"} for any body, including a minimal one. Do not add a
+// resource-creation call back here.
 
 // Group permission scopes FGAP v2 defines for delegating membership management
 // over a group.
@@ -31,26 +40,6 @@ const (
 	// (e.g. nested membership). The design grants both to a custodian.
 	ScopeManageMembership = "manage-membership"
 )
-
-// AuthzResource is the subset of an Authorization Services resource
-// representation the reconciler uses to register a group as a permission target
-// on the admin-permissions client.
-type AuthzResource struct {
-	// ID is the resource's UUID (read-only).
-	ID string `json:"_id,omitempty"`
-	// Name is the resource name (the reconciler uses the role group's path).
-	Name string `json:"name"`
-	// Type is the resource type, "Groups" for a group resource.
-	Type string `json:"type,omitempty"`
-	// Scopes are the authorization scopes the resource exposes.
-	Scopes []AuthzScope `json:"scopes,omitempty"`
-}
-
-// AuthzScope is an Authorization Services scope reference (by name).
-type AuthzScope struct {
-	// Name is the scope name, e.g. manage-members.
-	Name string `json:"name"`
-}
 
 // GroupPolicy is the subset of an Authorization Services group policy the
 // reconciler creates to name the custodian group(s) a permission applies to.
@@ -75,13 +64,23 @@ type GroupPolicyMember struct {
 
 // ScopePermission is the subset of an Authorization Services scope-permission
 // the reconciler creates to bind the manage-members/manage-membership scopes
-// over a group resource to a custodian group policy.
+// over a role group to a custodian group policy.
 type ScopePermission struct {
 	// ID is the permission's UUID (read-only).
 	ID string `json:"id,omitempty"`
 	// Name is the permission name.
 	Name string `json:"name"`
-	// Resources are the resource IDs (or names) the permission applies to.
+	// Type is the permission type, always "scope" here.
+	Type string `json:"type,omitempty"`
+	// ResourceType is the FGAP v2 admin resource type the permission is scoped
+	// to, "Groups" for a group permission. Setting it is what makes Keycloak
+	// resolve each entry in Resources as an object of that type and create the
+	// per-object authorization resource on demand, instead of requiring a
+	// resource this client is not allowed to POST.
+	ResourceType string `json:"resourceType,omitempty"`
+	// Resources are the objects the permission applies to. With ResourceType
+	// set they are the target objects' own UUIDs — for "Groups", the role
+	// group's Keycloak group UUID.
 	Resources []string `json:"resources,omitempty"`
 	// Scopes are the scope IDs (or names) granted.
 	Scopes []string `json:"scopes,omitempty"`
@@ -95,17 +94,6 @@ type ScopePermission struct {
 // once via FindClientByClientID("admin-permissions").
 func (c *Client) authzPath(permClientUUID, suffix string) string {
 	return c.adminPath("/clients/" + url.PathEscape(permClientUUID) + "/authz/resource-server" + suffix)
-}
-
-// CreateGroupResource registers a group as an FGAP v2 permission resource on the
-// admin-permissions client via POST .../authz/resource-server/resource,
-// exposing the manage-members/manage-membership scopes, and returns its UUID. An
-// already-existing resource is surfaced as an *APIError reporting IsConflict.
-func (c *Client) CreateGroupResource(ctx context.Context, permClientUUID string, resource AuthzResource) (string, error) {
-	if resource.Type == "" {
-		resource.Type = "Groups"
-	}
-	return c.doCreateReturningBody(ctx, c.authzPath(permClientUUID, "/resource"), resource)
 }
 
 // CreateGroupPolicy creates an FGAP v2 group policy naming the custodian
@@ -163,12 +151,19 @@ func (c *Client) findAuthzByName(ctx context.Context, permClientUUID, kindSuffix
 }
 
 // CreateScopePermission creates an FGAP v2 scope permission binding the given
-// scopes over the group resource to the custodian group policy via
+// scopes over the groups named in Resources to the custodian group policy via
 // POST .../authz/resource-server/permission/scope, and returns its UUID. This
 // is the object that actually grants a custodian group the
-// manage-members/manage-membership scope over a role group (ADR-20). An
-// already-existing permission is surfaced as an *APIError reporting IsConflict.
+// manage-members/manage-membership scope over a role group (ADR-20), and the
+// only object this client creates against the group being delegated: Keycloak
+// creates the backing authorization resource for each entry in Resources
+// itself. Scopes may be named rather than given by id; Keycloak resolves them.
+// An already-existing permission is surfaced as an *APIError reporting
+// IsConflict.
 func (c *Client) CreateScopePermission(ctx context.Context, permClientUUID string, permission ScopePermission) (string, error) {
+	if permission.Type == "" {
+		permission.Type = "scope"
+	}
 	return c.doCreateReturningBody(ctx, c.authzPath(permClientUUID, "/permission/scope"), permission)
 }
 
