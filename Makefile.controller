@@ -23,7 +23,7 @@ CONTROLLER_PLATFORM   ?= linux/arm64
 
 # Multi-arch (manifest list) platforms for the controller image. The buildx
 # builder itself is the shared $(BUILDX_BUILDER) defined in the root Makefile
-# before the include: both services cross-compile identically, so they
+# before the include: both managers cross-compile identically, so they
 # intentionally share one docker-container builder rather than each bootstrapping
 # its own. controller-docker-buildx-builder below is deliberately equivalent to
 # the root docker-buildx-builder target.
@@ -198,7 +198,7 @@ controller-docker-push: ## Build for $(CONTROLLER_PLATFORM) and push $(CONTROLLE
 	docker buildx build --platform $(CONTROLLER_PLATFORM) $(call oci-build-args,CONTROLLER) -f Dockerfile.controller -t $(CONTROLLER_IMAGE) --push .
 
 # Multi-arch controller image index. Mirrors authenticator-docker-buildx and
-# reuses the same shared $(BUILDX_BUILDER), since both services produce identical
+# reuses the same shared $(BUILDX_BUILDER), since both managers produce identical
 # cross-compiled output from one docker-container builder. No QEMU is required —
 # Dockerfile.controller pins the builder stage to $BUILDPLATFORM and
 # cross-compiles via the Go toolchain.
