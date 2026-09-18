@@ -3,6 +3,7 @@ package keycloak
 import (
 	"context"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,8 +56,12 @@ type fakeClient struct {
 	fgapPermissions []string
 	// fgapPermissionTargets records, per permission name, the group UUIDs the
 	// permission was scoped to, so a test asserts it named the role group itself.
-	fgapPermissionTargets map[string][]string
-	fgapDeletes           []string
+	fgapPermissionTargets  map[string][]string
+	fgapDeletes            []string
+	fgapPolicyObjects      map[string]keycloak.GroupPolicy
+	fgapPermissionObjects  map[string]keycloak.ScopePermission
+	fgapPermissionErrorFor string
+	fgapDeleteErrorFor     string
 
 	// groupGetNotFoundOnce, when an entry is true for a normalized path, makes the
 	// next GetGroupByPath for that path report NotFound exactly once (then the entry
@@ -154,6 +159,8 @@ func newFakeClient(existingGroups ...string) *fakeClient {
 		clientDescriptions:   map[string]string{},
 
 		fgapPermissionTargets: map[string][]string{},
+		fgapPolicyObjects:     map[string]keycloak.GroupPolicy{},
+		fgapPermissionObjects: map[string]keycloak.ScopePermission{},
 	}
 	for _, p := range existingGroups {
 		f.addGroup(p)
@@ -334,7 +341,7 @@ func (f *fakeClient) CreateScopePermission(ctx context.Context, permClientUUID s
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("FGAPPermission:" + permission.Name)
-	if permission.ResourceType != "Groups" {
+	if permission.ResourceType != "Groups" && permission.ResourceType != "Users" {
 		return "", &keycloak.APIError{
 			StatusCode: http.StatusBadRequest, Method: http.MethodPost, Path: "permission/scope",
 			Message: "resourceType must be Groups, got " + strconv.Quote(permission.ResourceType),
@@ -392,7 +399,14 @@ func (f *fakeClient) DeleteScopePermissionIfExists(ctx context.Context, permClie
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("FGAPDelete:" + permissionID)
+	if permissionID == f.fgapDeleteErrorFor {
+		return &keycloak.APIError{StatusCode: 500}
+	}
 	f.fgapDeletes = append(f.fgapDeletes, permissionID)
+	delete(f.fgapPolicyObjects, strings.TrimPrefix(permissionID, "pol-"))
+	delete(f.fgapPermissionObjects, strings.TrimPrefix(permissionID, "perm-"))
+	f.fgapPolicies = slicesDelete(f.fgapPolicies, strings.TrimPrefix(permissionID, "pol-"))
+	f.fgapPermissions = slicesDelete(f.fgapPermissions, strings.TrimPrefix(permissionID, "perm-"))
 	return nil
 }
 
@@ -820,3 +834,75 @@ var (
 	_ ClientClient     = (*fakeClient)(nil)
 	_ MembershipClient = (*fakeClient)(nil)
 )
+
+func slicesDelete(values []string, value string) []string {
+	out := values[:0]
+	for _, v := range values {
+		if v != value {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func (f *fakeClient) EnsureGroupPolicy(ctx context.Context, clientID string, desired keycloak.GroupPolicy) (string, bool, error) {
+	f.mu.Lock()
+	current, exists := f.fgapPolicyObjects[desired.Name]
+	f.mu.Unlock()
+	if exists && reflect.DeepEqual(current, desired) {
+		return "pol-" + desired.Name, false, nil
+	}
+	if !exists {
+		if _, err := f.CreateGroupPolicy(ctx, clientID, desired); err != nil {
+			return "", false, err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fgapPolicyObjects[desired.Name] = desired
+	return "pol-" + desired.Name, true, nil
+}
+
+func (f *fakeClient) EnsureScopePermission(ctx context.Context, clientID string, desired keycloak.ScopePermission) (string, bool, error) {
+	f.mu.Lock()
+	current, exists := f.fgapPermissionObjects[desired.Name]
+	failure := f.fgapPermissionErrorFor == desired.Name
+	f.mu.Unlock()
+	if failure {
+		return "", false, &keycloak.APIError{StatusCode: 500}
+	}
+	if exists && reflect.DeepEqual(current, desired) {
+		return "perm-" + desired.Name, false, nil
+	}
+	if !exists {
+		if _, err := f.CreateScopePermission(ctx, clientID, desired); err != nil {
+			return "", false, err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fgapPermissionObjects[desired.Name] = desired
+	f.fgapPermissionTargets[desired.Name] = append([]string(nil), desired.Resources...)
+	return "perm-" + desired.Name, true, nil
+}
+
+func (f *fakeClient) GetGroupPolicy(ctx context.Context, clientID, id string) (*keycloak.GroupPolicy, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	policy, ok := f.fgapPolicyObjects[strings.TrimPrefix(id, "pol-")]
+	if !ok {
+		return nil, notFoundErr("policy/" + id)
+	}
+	return &policy, nil
+}
+func (f *fakeClient) ListScopePermissions(ctx context.Context, clientID, prefix string) ([]keycloak.ScopePermission, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []keycloak.ScopePermission
+	for name, permission := range f.fgapPermissionObjects {
+		if strings.HasPrefix(name, prefix) {
+			out = append(out, permission)
+		}
+	}
+	return out, nil
+}

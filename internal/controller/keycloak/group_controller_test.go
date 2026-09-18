@@ -123,7 +123,7 @@ func TestGroupReconcileCreate(t *testing.T) {
 	// is the seeded custodian) under resourceType Groups — the FGAP v2 shape the
 	// admin-permissions client accepts. The fake rejects any other shape, so this
 	// also pins which group was delegated, not merely that a permission was made.
-	permName := "holos:custodian-perm:projects/my-project/roles/owner:projects/my-project/custodians/owner"
+	permName := custodianTargetPermissionPrefix + "projects/my-project/roles/owner"
 	if got := fake.fgapPermissionTargets[permName]; len(got) != 1 || got[0] != "grp-2" {
 		t.Errorf("scope permission %q targets = %v, want [grp-2] (the role group's UUID)", permName, got)
 	}

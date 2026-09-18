@@ -55,10 +55,14 @@ type ClientRoleReference struct {
 
 // CustodianReference names a custodian group that may manage the membership of
 // the group declaring it (ADR-3's custodian-approved membership model, ADR-20).
-// Members of the referenced custodian group are delegated management of the
-// declaring group's membership (e.g. via Keycloak Fine-Grained Admin
-// Permissions v2 manage-members/manage-membership group scope). The referent is
-// a Keycloak group path; this API group does not depend on any Keycloak type.
+// Members of the referenced custodian group may find the declaring group and
+// add or remove memberships through the Admin Console user's Groups tab. They may
+// also view existing users throughout the realm and details of other delegated
+// role groups to find membership candidates. Group rosters are not granted.
+// Membership writes require both the candidate-user and target-group grants;
+// delegation does not grant user administration or writes to other groups.
+// The referent is a Keycloak group path; this API group does not depend on any
+// Keycloak type.
 type CustodianReference struct {
 	// Path is the Keycloak group path of the custodian group whose members may
 	// manage the declaring group's membership (e.g.
@@ -201,9 +205,9 @@ type GroupStatus struct {
 
 	// ManagedCustodians records the custodian group paths this CR has wired FGAP v2
 	// delegation for, so a custodian dropped from spec.custodians has its
-	// delegation policy and scope permission removed on the next reconcile rather
-	// than left able to manage membership (the delegation is reconciled to the
-	// desired set, not add-only).
+	// delegation removed from the aggregate policies and permissions on the next
+	// reconcile rather than left able to manage membership. Delegation is
+	// reconciled to the desired set, not add-only.
 	//
 	// +optional
 	// +listType=atomic

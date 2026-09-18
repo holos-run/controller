@@ -2,6 +2,7 @@ package keycloak
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 )
@@ -178,5 +179,166 @@ func TestFindPermissionByNameNotFound(t *testing.T) {
 	}
 	if id != "" {
 		t.Errorf("id = %q, want empty for no match", id)
+	}
+}
+
+func TestEnsureScopePermissionUpgradeAndReadback(t *testing.T) {
+	for _, resourceType := range []string{"Groups", "Users"} {
+		t.Run(resourceType, func(t *testing.T) {
+			desired := ScopePermission{Name: "custodian-permission", ResourceType: resourceType, Scopes: []string{ScopeView, ScopeManageGroupMembership}, Policies: []string{"policy-new"}}
+			if resourceType == "Groups" {
+				desired.Resources = []string{"group-uuid"}
+				desired.Scopes = []string{ScopeView, ScopeViewMembers, ScopeManageMembership}
+			}
+			current := desired
+			if resourceType == "Users" {
+				current.Resources = []string{"out-of-band-narrowed-user"}
+			}
+			current.Type, current.Logic, current.DecisionStrategy = "scope", "NEGATIVE", "AFFIRMATIVE"
+			current.ID = "permission-live"
+			current.Scopes = []string{ScopeManageMembers}
+			current.Policies = []string{"policy-old"}
+			puts := 0
+			c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == tokenPath {
+					writeToken(w)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case authzBase + "/permission":
+					_ = json.NewEncoder(w).Encode([]authzNamed{{ID: current.ID, Name: current.Name}})
+				case authzBase + "/permission/scope/permission-live":
+					if r.Method == http.MethodPut {
+						puts++
+						if err := json.NewDecoder(r.Body).Decode(&current); err != nil {
+							t.Error(err)
+						}
+						w.WriteHeader(http.StatusNoContent)
+					} else {
+						// Some Keycloak versions return populated associations; hydration must
+						// replace rather than append them, or every reconcile writes again.
+						_ = json.NewEncoder(w).Encode(current)
+					}
+				case authzBase + "/policy/permission-live/resources":
+					out := []map[string]string{}
+					if current.ResourceType == "Users" && len(current.Resources) == 0 {
+						out = append(out, map[string]string{"_id": "all-users-authz-id", "name": "Users"})
+					}
+					for _, id := range current.Resources {
+						out = append(out, map[string]string{"_id": "authz-resource-id", "name": id})
+					}
+					_ = json.NewEncoder(w).Encode(out)
+				case authzBase + "/policy/permission-live/scopes":
+					out := []authzNamed{}
+					for _, name := range current.Scopes {
+						out = append(out, authzNamed{ID: "scope-uuid-" + name, Name: name})
+					}
+					_ = json.NewEncoder(w).Encode(out)
+				case authzBase + "/policy/permission-live/associatedPolicies":
+					out := []authzNamed{}
+					for _, id := range current.Policies {
+						out = append(out, authzNamed{ID: id, Name: "custodian-policy"})
+					}
+					_ = json.NewEncoder(w).Encode(out)
+				default:
+					t.Errorf("unexpected endpoint %s", r.URL)
+					w.WriteHeader(404)
+				}
+			}))
+			for _, wantChanged := range []bool{true, false} {
+				id, changed, err := c.EnsureScopePermission(context.Background(), "perm-uuid", desired)
+				if err != nil || id != "permission-live" || changed != wantChanged {
+					t.Fatalf("ensure: id=%s changed=%v err=%v", id, changed, err)
+				}
+			}
+			if puts != 1 || !stringSetEqual(current.Scopes, desired.Scopes) || !stringSetEqual(current.Resources, desired.Resources) || !stringSetEqual(current.Policies, desired.Policies) || current.Logic != "POSITIVE" || current.DecisionStrategy != "UNANIMOUS" {
+				t.Fatalf("permission not converged exactly once: puts=%d current=%+v", puts, current)
+			}
+		})
+	}
+}
+
+func TestEnsureGroupPolicyRepairsRecreatedGroup(t *testing.T) {
+	current := GroupPolicy{ID: "current-policy", Name: "custodian", Type: "group", Logic: "POSITIVE", DecisionStrategy: "UNANIMOUS", Groups: []GroupPolicyMember{{ID: "old-group", ExtendChildren: true}}}
+	puts := 0
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == tokenPath {
+			writeToken(w)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case authzBase + "/policy":
+			_ = json.NewEncoder(w).Encode([]authzNamed{{ID: current.ID, Name: current.Name}})
+		case authzBase + "/policy/group/current-policy":
+			if r.Method == http.MethodPut {
+				puts++
+				if err := json.NewDecoder(r.Body).Decode(&current); err != nil {
+					t.Error(err)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			} else {
+				_ = json.NewEncoder(w).Encode(current)
+			}
+		default:
+			t.Errorf("unexpected endpoint %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	desired := GroupPolicy{Name: "custodian", Groups: []GroupPolicyMember{{ID: "new-group"}}}
+	for _, wantChanged := range []bool{true, false} {
+		id, changed, err := c.EnsureGroupPolicy(context.Background(), "perm-uuid", desired)
+		if err != nil || id != "current-policy" || changed != wantChanged {
+			t.Fatalf("ensure: id=%s changed=%v err=%v", id, changed, err)
+		}
+	}
+	if puts != 1 || current.Groups[0].ExtendChildren || current.Groups[0].ID != "new-group" {
+		t.Fatalf("policy not repaired exactly once: %+v", current)
+	}
+}
+
+func TestListScopePermissionsPaginatesAndFilters(t *testing.T) {
+	pages := 0
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == tokenPath {
+			writeToken(w)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case authzBase + "/permission":
+			pages++
+			if r.URL.Query().Get("max") != "100" {
+				t.Errorf("page size=%s", r.URL.Query().Get("max"))
+			}
+			if r.URL.Query().Get("first") == "0" {
+				out := make([]ScopePermission, 100)
+				for i := range out {
+					out[i] = ScopePermission{ID: "unrelated", Name: "other-holos:membership:target", Type: "scope"}
+				}
+				_ = json.NewEncoder(w).Encode(out)
+			} else {
+				if r.URL.Query().Get("first") != "100" {
+					t.Errorf("offset=%s", r.URL.Query().Get("first"))
+				}
+				_ = json.NewEncoder(w).Encode([]ScopePermission{{ID: "kept", Name: "holos:membership:target", Type: "scope"}, {ID: "wrong-type", Name: "holos:membership:policy", Type: "group"}})
+			}
+		case authzBase + "/permission/scope/kept":
+			_ = json.NewEncoder(w).Encode(ScopePermission{ID: "kept", Name: "holos:membership:target", Type: "scope", ResourceType: "Groups"})
+		case authzBase + "/policy/kept/resources":
+			_, _ = w.Write([]byte(`[{"_id":"authz-id","name":"group-id"}]`))
+		case authzBase + "/policy/kept/scopes":
+			_, _ = w.Write([]byte(`[{"id":"scope-id","name":"manage-membership"}]`))
+		case authzBase + "/policy/kept/associatedPolicies":
+			_, _ = w.Write([]byte(`[{"id":"policy-id","name":"holos:custodians:target"}]`))
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	permissions, err := c.ListScopePermissions(context.Background(), "perm-uuid", "holos:membership:")
+	if err != nil || pages != 2 || len(permissions) != 1 || permissions[0].Resources[0] != "group-id" || permissions[0].Policies[0] != "policy-id" {
+		t.Fatalf("incomplete aggregate scan: pages=%d result=%+v err=%v", pages, permissions, err)
 	}
 }

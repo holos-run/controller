@@ -36,8 +36,8 @@ const groupFinalizer = "group.keycloak.holos.run/finalizer"
 // adminPermissionsClientID is the clientId of the realm-management client that
 // hosts Fine-Grained Admin Permissions v2 (FGAP v2) Authorization Services. The
 // group reconciler resolves it once via FindClientByClientID to program custodian
-// delegation as two authorization objects on it — a group policy naming the
-// custodian group, and a scope permission over the role group — while Keycloak
+// delegation as three authorization objects on it — a group policy naming the
+// custodian group, and permissions over the role group and existing realm users — while Keycloak
 // derives the backing per-group resource itself (ADR-20, "Custodian delegation —
 // FGAP v2 group scope").
 const adminPermissionsClientID = "admin-permissions"
@@ -87,14 +87,13 @@ type GroupClient interface {
 	// a role the group does not hold is idempotent on Keycloak's side.
 	RemoveClientRoleFromGroup(ctx context.Context, groupID, clientUUID string, role keycloak.ClientRole) error
 
-	// CreateGroupPolicy creates an FGAP v2 group policy naming the custodian
-	// group(s), returning its UUID. An already-existing policy reports IsConflict.
-	CreateGroupPolicy(ctx context.Context, permClientUUID string, policy keycloak.GroupPolicy) (string, error)
-	// CreateScopePermission binds the manage-members/manage-membership scopes over
-	// the role group named by UUID under resourceType Groups to the custodian
-	// group policy, returning its UUID. An already-existing permission reports
-	// IsConflict.
-	CreateScopePermission(ctx context.Context, permClientUUID string, permission keycloak.ScopePermission) (string, error)
+	// EnsureGroupPolicy converges the custodian policy, returning its ID and whether it mutated.
+	EnsureGroupPolicy(ctx context.Context, permClientUUID string, policy keycloak.GroupPolicy) (string, bool, error)
+	// EnsureScopePermission converges managed permission scopes and associations.
+	EnsureScopePermission(ctx context.Context, permClientUUID string, permission keycloak.ScopePermission) (string, bool, error)
+	// ListScopePermissions enumerates and hydrates every owned target permission.
+	ListScopePermissions(ctx context.Context, permClientUUID, prefix string) ([]keycloak.ScopePermission, error)
+	GetGroupPolicy(ctx context.Context, permClientUUID, id string) (*keycloak.GroupPolicy, error)
 	// FindPolicyByName returns the UUID of the group policy with the exact name, or
 	// "" when none exists — used to recover a policy's id after a 409 create so it
 	// can be pruned later by id.
@@ -336,11 +335,11 @@ func (r *GroupReconciler) reconcileMembershipThenSucceed(ctx context.Context, lo
 
 	roleMutated, err := r.conferClientRoles(ctx, kc, group, groupID)
 	if err != nil {
-		return r.fail(ctx, group, err)
+		return r.fail(ctx, group, err, created || roleMutated)
 	}
 	custodianMutated, err := r.configureCustodians(ctx, kc, group, groupID)
 	if err != nil {
-		return r.fail(ctx, group, err)
+		return r.fail(ctx, group, err, created || roleMutated || custodianMutated)
 	}
 
 	extraChanged := beforeGroupID != group.Status.GroupID ||
@@ -650,158 +649,213 @@ func (r *GroupReconciler) resolveClientID(ctx context.Context, namespace string,
 // id on the next reconcile.
 const managedCustodianSep = "|"
 
-// configureCustodians reconciles FGAP v2 custodian delegation to the desired set
-// declared in spec.custodians. For each declared custodian it creates a group
-// policy on the admin-permissions client naming the custodian group, and binds the
-// manage-members/manage-membership scopes over this group — named by its Keycloak
-// UUID under resourceType Groups, which is what makes Keycloak create the backing
-// authorization resource itself — to that policy via a scope permission, so a
-// custodian manages this group's membership without realm-admin rights (ADR-20).
-// It then prunes the delegation
-// (scope permission + group policy) for any custodian this CR previously managed
-// (recorded in status.managedCustodians) that is no longer desired, so a custodian
-// removed from the spec can no longer manage membership (the add-only gap).
-// status.managedCustodians is rewritten to the new desired set.
-//
-// The creates tolerate a 409 (a prior reconcile already programmed them) as
-// success; on that conflict path the object's UUID is unknown, so the created id
-// recorded for pruning may be empty. The prune therefore deletes by id only when
-// one was captured — the common case where this controller created the objects.
-func (r *GroupReconciler) configureCustodians(ctx context.Context, kc GroupClient, group *keycloakv1alpha1.Group, groupID string) (bool, error) {
-	mutated := false
-	prev := parseManagedCustodians(group.Status.ManagedCustodians)
+// Each target owns one group policy (OR of its custodians) and one membership
+// permission. Shared read grants use a single union group policy: Keycloak's
+// partial evaluator does not honor OR between separately associated policies.
+const (
+	custodianTargetPolicyPrefix     = "holos:custodians:"
+	custodianTargetPermissionPrefix = "holos:membership:"
+	custodianDirectoryPolicy        = "holos:custodian-directory"
+	custodianUsersPermission        = "holos:custodian-users"
+	custodianGroupsPermission       = "holos:custodian-groups"
+)
 
-	// Track the managed custodian set live, seeded from what is already recorded, and
-	// persist it via defer — adding each custodian the instant its FGAP objects are
-	// created and removing each stale one the instant its objects are deleted. This
-	// keeps status.managedCustodians accurate even if a later custodian step fails
-	// mid-loop, so a subsequent adopted-release prune (which trusts this set) does not
-	// miss an already-created delegation (the partial-failure leak).
+func (r *GroupReconciler) configureCustodians(ctx context.Context, kc GroupClient, group *keycloakv1alpha1.Group, groupID string) (mutated bool, retErr error) {
+	previous := parseManagedCustodians(group.Status.ManagedCustodians)
+	if len(previous) == 0 && len(group.Spec.Custodians) == 0 {
+		return false, nil
+	}
 	managed := map[string]managedCustodian{}
-	for k, v := range prev {
-		managed[k] = v
+	for path, entry := range previous {
+		managed[path] = entry
 	}
 	defer func() { group.Status.ManagedCustodians = serializeManagedCustodians(managed) }()
-
-	// When the spec declares custodians, ensure the delegation objects exist.
-	var permClient *keycloak.OIDCClient
-	if len(group.Spec.Custodians) > 0 || len(prev) > 0 {
-		c, err := kc.FindClientByClientID(ctx, adminPermissionsClientID)
-		recordKeycloakAPI(opFindClientByClientID, err)
-		if err != nil {
-			return mutated, fmt.Errorf("finding the %q client for custodian delegation: %w", adminPermissionsClientID, err)
-		}
-		if c == nil {
-			if len(group.Spec.Custodians) > 0 {
-				return mutated, fmt.Errorf("the %q client is not present; FGAP v2 must be enabled to configure custodians", adminPermissionsClientID)
-			}
-			// No spec custodians and the perm client is gone: nothing left to prune.
-			for k := range managed {
-				delete(managed, k)
-			}
-			return mutated, nil
-		}
-		permClient = c
+	permClient, err := kc.FindClientByClientID(ctx, adminPermissionsClientID)
+	recordKeycloakAPI(opFindClientByClientID, err)
+	if err != nil {
+		return false, err
 	}
-
+	if permClient == nil {
+		if len(group.Spec.Custodians) > 0 {
+			return false, fmt.Errorf("the %q client is not present; FGAP v2 must be enabled to configure custodians", adminPermissionsClientID)
+		}
+		clear(managed)
+		return false, nil
+	}
 	desired := map[string]bool{}
-	if len(group.Spec.Custodians) > 0 {
-		for _, custodian := range group.Spec.Custodians {
-			custodianGroup, err := kc.GetGroupByPath(ctx, custodian.Path)
-			recordKeycloakAPI(opGetGroupByPath, err)
-			if err != nil {
-				return mutated, fmt.Errorf("resolving custodian group %q for Keycloak group %q: %w", custodian.Path, group.Spec.Path, err)
-			}
-
-			policyName := fmt.Sprintf("holos:custodian:%s:%s", group.Spec.Path, custodian.Path)
-			policyID, err := kc.CreateGroupPolicy(ctx, permClient.ID, keycloak.GroupPolicy{
-				Name:   policyName,
-				Type:   "group",
-				Groups: []keycloak.GroupPolicyMember{{ID: custodianGroup.ID}},
-			})
-			recordKeycloakAPI(opCreateGroupPolicy, ignoreConflict(err))
-			if err != nil && !keycloak.IsConflict(err) {
-				return mutated, fmt.Errorf("creating custodian policy for Keycloak group %q: %w", group.Spec.Path, err)
-			}
-			if err == nil {
-				mutated = true
-			}
-			// On a 409 (already exists) the create returns no id; resolve it by name
-			// so status records a real, prunable UUID rather than an empty string.
-			policyID, err = r.resolvePolicyID(ctx, kc, permClient.ID, policyName, policyID, prev[custodian.Path].policyID)
-			if err != nil {
-				return mutated, fmt.Errorf("resolving custodian policy id for Keycloak group %q: %w", group.Spec.Path, err)
-			}
-
-			permName := fmt.Sprintf("holos:custodian-perm:%s:%s", group.Spec.Path, custodian.Path)
-			// The role group is named by its own UUID under resourceType Groups:
-			// Keycloak then creates the per-group authorization resource itself.
-			// Scope names are resolved server-side.
-			permID, permErr := kc.CreateScopePermission(ctx, permClient.ID, keycloak.ScopePermission{
-				Name:         permName,
-				Type:         "scope",
-				ResourceType: "Groups",
-				Resources:    []string{groupID},
-				Scopes:       []string{keycloak.ScopeManageMembers, keycloak.ScopeManageMembership},
-				Policies:     []string{idOrName(policyID, policyName)},
-			})
-			recordKeycloakAPI(opCreateScopePermission, ignoreConflict(permErr))
-			if permErr != nil && !keycloak.IsConflict(permErr) {
-				return mutated, fmt.Errorf("binding custodian permission for Keycloak group %q: %w", group.Spec.Path, permErr)
-			}
-			if permErr == nil {
-				mutated = true
-			}
-			permID, err = r.resolvePermissionID(ctx, kc, permClient.ID, permName, permID, prev[custodian.Path].permID)
-			if err != nil {
-				return mutated, fmt.Errorf("resolving custodian permission id for Keycloak group %q: %w", group.Spec.Path, err)
-			}
-
-			// Record the custodian as managed the instant its objects exist, so a
-			// later custodian's failure does not strand this one untracked.
-			managed[custodian.Path] = managedCustodian{path: custodian.Path, permID: permID, policyID: policyID}
-			desired[custodian.Path] = true
+	members := map[string]keycloak.GroupPolicyMember{}
+	for _, custodian := range group.Spec.Custodians {
+		found, err := kc.GetGroupByPath(ctx, custodian.Path)
+		recordKeycloakAPI(opGetGroupByPath, err)
+		if err != nil {
+			return mutated, fmt.Errorf("resolving custodian %q: %w", custodian.Path, err)
+		}
+		desired[custodian.Path] = true
+		members[found.ID] = keycloak.GroupPolicyMember{ID: found.ID}
+	}
+	policyName := custodianTargetPolicyPrefix + group.Spec.Path
+	permissionName := custodianTargetPermissionPrefix + group.Spec.Path
+	if len(desired) > 0 {
+		policyID, changed, err := kc.EnsureGroupPolicy(ctx, permClient.ID, keycloak.GroupPolicy{Name: policyName, Groups: sortedPolicyMembers(members)})
+		recordKeycloakAPI(opEnsureGroupPolicy, err)
+		mutated = mutated || changed
+		if err != nil {
+			return mutated, err
+		}
+		// Persist newly created policy ownership before any later permission can fail.
+		for path := range desired {
+			managed[path] = managedCustodian{path: path, policyID: policyID, permID: previous[path].permID}
+		}
+		permissionID, changed, err := kc.EnsureScopePermission(ctx, permClient.ID, keycloak.ScopePermission{Name: permissionName, ResourceType: "Groups", Resources: []string{groupID}, Scopes: []string{keycloak.ScopeManageMembership}, Policies: []string{policyID}})
+		recordKeycloakAPI(opEnsureScopePermission, err)
+		mutated = mutated || changed
+		if err != nil {
+			return mutated, err
+		}
+		for path := range desired {
+			managed[path] = managedCustodian{path: path, policyID: policyID, permID: permissionID}
+		}
+	} else {
+		changed, err := r.deleteCustodianObject(ctx, kc, permClient.ID, permissionName, false)
+		mutated = mutated || changed
+		if err != nil {
+			return mutated, err
+		}
+		changed, err = r.deleteCustodianObject(ctx, kc, permClient.ID, policyName, true)
+		mutated = mutated || changed
+		if err != nil {
+			return mutated, err
 		}
 	}
+	// Remove legacy per-custodian permissions/policies on both upgrade and removal.
+	// Names are recomputed: status IDs may refer to deleted/recreated objects.
+	for path := range managed {
+		for _, old := range []struct {
+			name   string
+			policy bool
+		}{
+			{fmt.Sprintf("holos:custodian-perm:%s:%s", group.Spec.Path, path), false},
+			{fmt.Sprintf("holos:custodian-users:%s:%s", group.Spec.Path, path), false},
+			{fmt.Sprintf("holos:custodian:%s:%s", group.Spec.Path, path), true},
+		} {
+			changed, err := r.deleteCustodianObject(ctx, kc, permClient.ID, old.name, old.policy)
+			mutated = mutated || changed
+			if err != nil {
+				return mutated, err
+			}
+		}
+	}
+	changed, err := r.syncCustodianDirectory(ctx, kc, permClient.ID)
+	mutated = mutated || changed
+	if err != nil {
+		return mutated, err
+	}
+	// Keep removed entries tracked until shared cleanup succeeds, so retrying a
+	// failed last-custodian deletion still removes the shared authorization.
+	for path := range managed {
+		if !desired[path] {
+			delete(managed, path)
+		}
+	}
+	return mutated, nil
+}
 
-	// Prune the delegation for custodians no longer desired: delete the scope
-	// permission first (it references the policy), then the group policy. Both go
-	// through the generic policy-delete endpoint and tolerate an already-absent id.
-	// When a stored id is empty (a prior reconcile recorded it on a 409 before this
-	// fix), resolve it by its deterministic name first so the delegation is actually
-	// removed rather than silently leaked. Each is dropped from the managed set only
-	// after its objects are deleted, so a mid-prune failure leaves the rest tracked.
-	for path, old := range prev {
-		if desired[path] {
+func sortedPolicyMembers(members map[string]keycloak.GroupPolicyMember) []keycloak.GroupPolicyMember {
+	ids := make([]string, 0, len(members))
+	for id := range members {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]keycloak.GroupPolicyMember, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, members[id])
+	}
+	return out
+}
+
+func (r *GroupReconciler) deleteCustodianObject(ctx context.Context, kc GroupClient, clientID, name string, policy bool) (bool, error) {
+	var id string
+	var err error
+	if policy {
+		id, err = kc.FindPolicyByName(ctx, clientID, name)
+	} else {
+		id, err = kc.FindPermissionByName(ctx, clientID, name)
+	}
+	recordKeycloakAPI(opFindAuthz, err)
+	if err != nil || id == "" {
+		return false, err
+	}
+	err = kc.DeleteScopePermissionIfExists(ctx, clientID, id)
+	recordKeycloakAPI(opDeleteScopePermission, err)
+	return err == nil, err
+}
+
+// Shared read grants derive only from extant owned target permission/policy
+// pairs, not orphan policies. The controller's single worker and deployment's
+// leader election serialize this read/compute/write sequence within the realm.
+func (r *GroupReconciler) syncCustodianDirectory(ctx context.Context, kc GroupClient, clientID string) (mutated bool, retErr error) {
+	permissions, err := kc.ListScopePermissions(ctx, clientID, custodianTargetPermissionPrefix)
+	recordKeycloakAPI(opFindAuthz, err)
+	if err != nil {
+		return false, err
+	}
+	members := map[string]keycloak.GroupPolicyMember{}
+	resources := map[string]bool{}
+	for _, permission := range permissions {
+		if permission.ResourceType != "Groups" || len(permission.Resources) != 1 || len(permission.Policies) != 1 || len(permission.Scopes) != 1 || permission.Scopes[0] != keycloak.ScopeManageMembership {
 			continue
 		}
-		permName := fmt.Sprintf("holos:custodian-perm:%s:%s", group.Spec.Path, path)
-		permID, err := r.resolvePermissionID(ctx, kc, permClient.ID, permName, old.permID, "")
+		policy, err := kc.GetGroupPolicy(ctx, clientID, permission.Policies[0])
+		recordKeycloakAPI(opFindAuthz, err)
+		if keycloak.IsNotFound(err) {
+			continue
+		}
 		if err != nil {
-			return mutated, fmt.Errorf("resolving stale custodian permission id for Keycloak group %q: %w", group.Spec.Path, err)
+			return mutated, err
 		}
-		if permID != "" {
-			err := kc.DeleteScopePermissionIfExists(ctx, permClient.ID, permID)
-			recordKeycloakAPI(opDeleteScopePermission, err)
+		expected := custodianTargetPolicyPrefix + strings.TrimPrefix(permission.Name, custodianTargetPermissionPrefix)
+		if policy.Name != expected || len(policy.Groups) == 0 {
+			continue
+		}
+		resources[permission.Resources[0]] = true
+		for _, member := range policy.Groups {
+			members[member.ID] = keycloak.GroupPolicyMember{ID: member.ID}
+		}
+	}
+	if len(members) == 0 || len(resources) == 0 {
+		for _, object := range []struct {
+			name   string
+			policy bool
+		}{{custodianUsersPermission, false}, {custodianGroupsPermission, false}, {custodianDirectoryPolicy, true}} {
+			changed, err := r.deleteCustodianObject(ctx, kc, clientID, object.name, object.policy)
+			mutated = mutated || changed
 			if err != nil {
-				return mutated, fmt.Errorf("pruning custodian permission for Keycloak group %q: %w", group.Spec.Path, err)
+				return mutated, err
 			}
-			mutated = true
 		}
-		policyName := fmt.Sprintf("holos:custodian:%s:%s", group.Spec.Path, path)
-		policyID, err := r.resolvePolicyID(ctx, kc, permClient.ID, policyName, old.policyID, "")
+		return mutated, nil
+	}
+	policyID, changed, err := kc.EnsureGroupPolicy(ctx, clientID, keycloak.GroupPolicy{Name: custodianDirectoryPolicy, Groups: sortedPolicyMembers(members)})
+	recordKeycloakAPI(opEnsureGroupPolicy, err)
+	mutated = mutated || changed
+	if err != nil {
+		return mutated, err
+	}
+	ids := make([]string, 0, len(resources))
+	for id := range resources {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, permission := range []keycloak.ScopePermission{
+		{Name: custodianGroupsPermission, ResourceType: "Groups", Resources: ids, Scopes: []string{keycloak.ScopeView}, Policies: []string{policyID}},
+		{Name: custodianUsersPermission, ResourceType: "Users", Scopes: []string{keycloak.ScopeView, keycloak.ScopeManageGroupMembership}, Policies: []string{policyID}},
+	} {
+		_, changed, err := kc.EnsureScopePermission(ctx, clientID, permission)
+		recordKeycloakAPI(opEnsureScopePermission, err)
+		mutated = mutated || changed
 		if err != nil {
-			return mutated, fmt.Errorf("resolving stale custodian policy id for Keycloak group %q: %w", group.Spec.Path, err)
+			return mutated, err
 		}
-		if policyID != "" {
-			err := kc.DeleteScopePermissionIfExists(ctx, permClient.ID, policyID)
-			recordKeycloakAPI(opDeleteScopePermission, err)
-			if err != nil {
-				return mutated, fmt.Errorf("pruning custodian policy for Keycloak group %q: %w", group.Spec.Path, err)
-			}
-			mutated = true
-		}
-		delete(managed, path)
 	}
 	return mutated, nil
 }
@@ -845,45 +899,6 @@ func serializeManagedCustodians(managed map[string]managedCustodian) []string {
 		out = append(out, strings.Join([]string{mc.path, mc.permID, mc.policyID}, managedCustodianSep))
 	}
 	return out
-}
-
-// idOrName returns the UUID when known, else the name (Keycloak's scope-permission
-// policies field accepts either; on the conflict path the UUID is unknown so the
-// name is used).
-func idOrName(id, name string) string {
-	if id != "" {
-		return id
-	}
-	return name
-}
-
-// resolvePolicyID returns a non-empty policy UUID. createdID is what the create
-// returned (empty on a 409); priorID is the UUID stored from a previous reconcile.
-// When both are empty it looks the policy up by name via the search endpoint, so a
-// status entry always records a real, prunable id rather than an empty string.
-func (r *GroupReconciler) resolvePolicyID(ctx context.Context, kc GroupClient, permClientUUID, name, createdID, priorID string) (string, error) {
-	if createdID != "" {
-		return createdID, nil
-	}
-	if priorID != "" {
-		return priorID, nil
-	}
-	id, err := kc.FindPolicyByName(ctx, permClientUUID, name)
-	recordKeycloakAPI(opFindAuthz, err)
-	return id, err
-}
-
-// resolvePermissionID is the scope-permission analog of resolvePolicyID.
-func (r *GroupReconciler) resolvePermissionID(ctx context.Context, kc GroupClient, permClientUUID, name, createdID, priorID string) (string, error) {
-	if createdID != "" {
-		return createdID, nil
-	}
-	if priorID != "" {
-		return priorID, nil
-	}
-	id, err := kc.FindPermissionByName(ctx, permClientUUID, name)
-	recordKeycloakAPI(opFindAuthz, err)
-	return id, err
 }
 
 // reconcileDelete runs the finalizer. Per the claim model the Keycloak group
@@ -949,9 +964,15 @@ func (r *GroupReconciler) reconcileDelete(ctx context.Context, logger logr.Logge
 	// every delete path (created, adopted, gone, or replaced), so it never leaks —
 	// it is keyed by deterministic name + stored id, independent of the role group's
 	// current existence.
-	if err := r.pruneManagedCustodians(ctx, kc, group); err != nil {
-		r.Recorder.Event(group, corev1.EventTypeWarning, ReasonKeycloakError, err.Error())
-		return ctrl.Result{}, err
+	custodianMutated, err := r.pruneManagedCustodians(ctx, kc, group)
+	if err != nil {
+		return r.fail(ctx, group, err, custodianMutated)
+	}
+	if custodianMutated {
+		r.stampMutation(group)
+		if err := r.updateStatus(ctx, group); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	// Resolve the group currently at the path. If it is gone there is nothing more to
@@ -1049,48 +1070,12 @@ func (r *GroupReconciler) pruneManagedClientRoles(ctx context.Context, kc GroupC
 // the role group, so deleting the role group does not cascade them — they must be
 // pruned explicitly on EVERY delete path (created, adopted, gone, or replaced) or
 // they leak. The caller persists the cleared status by removing the finalizer.
-func (r *GroupReconciler) pruneManagedCustodians(ctx context.Context, kc GroupClient, group *keycloakv1alpha1.Group) error {
-	if len(group.Status.ManagedCustodians) == 0 {
-		return nil
-	}
-	permClient, err := kc.FindClientByClientID(ctx, adminPermissionsClientID)
-	recordKeycloakAPI(opFindClientByClientID, err)
-	if err != nil {
-		return fmt.Errorf("finding the %q client to revoke custodians on release: %w", adminPermissionsClientID, err)
-	}
-	if permClient == nil {
-		// The FGAP host client is gone; the delegation went with it. Nothing to prune.
-		group.Status.ManagedCustodians = nil
-		return nil
-	}
-	for _, mc := range parseManagedCustodians(group.Status.ManagedCustodians) {
-		permName := fmt.Sprintf("holos:custodian-perm:%s:%s", group.Spec.Path, mc.path)
-		permID, err := r.resolvePermissionID(ctx, kc, permClient.ID, permName, mc.permID, "")
-		if err != nil {
-			return fmt.Errorf("resolving custodian permission id to revoke on release: %w", err)
-		}
-		if permID != "" {
-			if err := kc.DeleteScopePermissionIfExists(ctx, permClient.ID, permID); err != nil {
-				recordKeycloakAPI(opDeleteScopePermission, err)
-				return fmt.Errorf("revoking custodian permission on release: %w", err)
-			}
-			recordKeycloakAPI(opDeleteScopePermission, nil)
-		}
-		policyName := fmt.Sprintf("holos:custodian:%s:%s", group.Spec.Path, mc.path)
-		policyID, err := r.resolvePolicyID(ctx, kc, permClient.ID, policyName, mc.policyID, "")
-		if err != nil {
-			return fmt.Errorf("resolving custodian policy id to revoke on release: %w", err)
-		}
-		if policyID != "" {
-			if err := kc.DeleteScopePermissionIfExists(ctx, permClient.ID, policyID); err != nil {
-				recordKeycloakAPI(opDeleteScopePermission, err)
-				return fmt.Errorf("revoking custodian policy on release: %w", err)
-			}
-			recordKeycloakAPI(opDeleteScopePermission, nil)
-		}
-	}
-	group.Status.ManagedCustodians = nil
-	return nil
+func (r *GroupReconciler) pruneManagedCustodians(ctx context.Context, kc GroupClient, group *keycloakv1alpha1.Group) (bool, error) {
+	// Reuse the same revocation path for spec removal and every finalizer path.
+	desired := group.Spec.Custodians
+	group.Spec.Custodians = nil
+	defer func() { group.Spec.Custodians = desired }()
+	return r.configureCustodians(ctx, kc, group, "")
 }
 
 // resolveInstance resolves the Instance referenced by the group's
@@ -1230,9 +1215,19 @@ func (r *GroupReconciler) handleCredentialError(ctx context.Context, group *keyc
 
 // fail records a Keycloak error as a False condition + Warning event and returns
 // the error so the request requeues with backoff, writing status only on a change.
-func (r *GroupReconciler) fail(ctx context.Context, group *keycloakv1alpha1.Group, err error) (ctrl.Result, error) {
-	if changed := markNotReady(&group.Status.Conditions, ReasonKeycloakError, err.Error(), group.Generation); changed {
+func (r *GroupReconciler) fail(ctx context.Context, group *keycloakv1alpha1.Group, err error, mutation ...bool) (ctrl.Result, error) {
+	mutated := len(mutation) > 0 && mutation[0]
+	// Stamp while the previous Ready state is still available for drift attribution.
+	if mutated {
+		r.stampMutation(group)
+	}
+	changed := markNotReady(&group.Status.Conditions, ReasonKeycloakError, err.Error(), group.Generation)
+	if changed {
 		r.Recorder.Event(group, corev1.EventTypeWarning, ReasonKeycloakError, err.Error())
+	}
+	// A repeat of the same failure can follow a successful external mutation;
+	// persist its provenance and managed IDs even when conditions did not change.
+	if changed || mutated {
 		if statusErr := r.updateStatus(ctx, group); statusErr != nil {
 			log.FromContext(ctx).Error(statusErr, "updating status after Keycloak error")
 		}

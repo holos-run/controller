@@ -2,43 +2,26 @@ package keycloak
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
+	"strings"
 )
 
-// Fine-Grained Admin Permissions v2 (FGAP v2, Keycloak >= 26.2) realizes
-// custodian delegation natively: a permission scoped to a role group grants a
-// custodian group the manage-members / manage-membership scopes over it, so a
-// custodian adds/removes the role group's members without realm-admin rights
-// (ADR-20, "Custodian delegation — FGAP v2 group scope").
-//
-// FGAP v2 is built on Keycloak's Authorization Services hosted by a realm
-// management client (the "admin-permissions" client). The delegation is exactly
-// two authorization objects on that client: a group policy naming the custodian
-// group, and a scope permission that binds the manage-members/manage-membership
-// scopes over the role group — named by its Keycloak UUID in Resources, under
-// ResourceType "Groups" — to that policy. This file is the thin REST seam over
-// those endpoints; the controller (ADR-20 Phase 4) sequences them. It exists
-// because the design uses native delegation (custodianDelegation: fgap-v2 is the
-// default); the controller-layer alternative needs none of it.
-//
-// Maintainer's note: the per-group authorization *resource* is created by
-// Keycloak itself when the scope permission names the group under a
-// ResourceType, and MUST NOT be POSTed by this client. The
-// admin-permissions client is system-managed and its resource set is fixed at
-// the four type-level resources (Clients, Groups, Roles, Users); a POST to
-// .../authz/resource-server/resource against it is rejected with 400
-// {"error":"unknown_error"} for any body, including a minimal one. Do not add a
-// resource-creation call back here.
-
-// Group permission scopes FGAP v2 defines for delegating membership management
-// over a group.
+// FGAP v2 delegates membership through two independent permissions: view and
+// manage-membership on the target group, and view and manage-group-membership
+// on Users. The latter permits choosing existing users, never editing them.
+// Keycloak creates authorization resources when resourceType is supplied; the
+// system-managed admin-permissions client does not accept resource POSTs.
 const (
-	// ScopeManageMembers permits adding/removing the group's direct members.
+	ScopeView                  = "view"
+	ScopeViewMembers           = "view-members"
+	ScopeManageMembership      = "manage-membership"
+	ScopeManageGroupMembership = "manage-group-membership"
+	// ScopeManageMembers manages user profiles; it is deliberately not delegated.
 	ScopeManageMembers = "manage-members"
-	// ScopeManageMembership permits managing the group's membership relations
-	// (e.g. nested membership). The design grants both to a custodian.
-	ScopeManageMembership = "manage-membership"
 )
 
 // GroupPolicy is the subset of an Authorization Services group policy the
@@ -49,7 +32,9 @@ type GroupPolicy struct {
 	// Name is the policy name.
 	Name string `json:"name"`
 	// Type is the policy type, always "group" here.
-	Type string `json:"type,omitempty"`
+	Type             string `json:"type,omitempty"`
+	Logic            string `json:"logic,omitempty"`
+	DecisionStrategy string `json:"decisionStrategy,omitempty"`
 	// Groups are the group definitions the policy grants to.
 	Groups []GroupPolicyMember `json:"groups,omitempty"`
 }
@@ -59,11 +44,11 @@ type GroupPolicyMember struct {
 	// ID is the custodian group's UUID.
 	ID string `json:"id"`
 	// ExtendChildren, when true, also applies to the group's children.
-	ExtendChildren bool `json:"extendChildren,omitempty"`
+	ExtendChildren bool `json:"extendChildren"`
 }
 
 // ScopePermission is the subset of an Authorization Services scope-permission
-// the reconciler creates to bind the manage-members/manage-membership scopes
+// the reconciler creates to bind the declared scopes
 // over a role group to a custodian group policy.
 type ScopePermission struct {
 	// ID is the permission's UUID (read-only).
@@ -71,7 +56,9 @@ type ScopePermission struct {
 	// Name is the permission name.
 	Name string `json:"name"`
 	// Type is the permission type, always "scope" here.
-	Type string `json:"type,omitempty"`
+	Type             string `json:"type,omitempty"`
+	Logic            string `json:"logic,omitempty"`
+	DecisionStrategy string `json:"decisionStrategy,omitempty"`
 	// ResourceType is the FGAP v2 admin resource type the permission is scoped
 	// to, "Groups" for a group permission. Setting it is what makes Keycloak
 	// resolve each entry in Resources as an object of that type and create the
@@ -81,7 +68,7 @@ type ScopePermission struct {
 	// Resources are the objects the permission applies to. With ResourceType
 	// set they are the target objects' own UUIDs — for "Groups", the role
 	// group's Keycloak group UUID.
-	Resources []string `json:"resources,omitempty"`
+	Resources []string `json:"resources"`
 	// Scopes are the scope IDs (or names) granted.
 	Scopes []string `json:"scopes,omitempty"`
 	// Policies are the policy IDs evaluated to grant the permission.
@@ -154,7 +141,7 @@ func (c *Client) findAuthzByName(ctx context.Context, permClientUUID, kindSuffix
 // scopes over the groups named in Resources to the custodian group policy via
 // POST .../authz/resource-server/permission/scope, and returns its UUID. This
 // is the object that actually grants a custodian group the
-// manage-members/manage-membership scope over a role group (ADR-20), and the
+// membership scope over a role group (ADR-20), and the
 // only object this client creates against the group being delegated: Keycloak
 // creates the backing authorization resource for each entry in Resources
 // itself. Scopes may be named rather than given by id; Keycloak resolves them.
@@ -188,4 +175,164 @@ func (c *Client) DeleteScopePermissionIfExists(ctx context.Context, permClientUU
 		return nil
 	}
 	return err
+}
+
+// GetGroupPolicy reads the complete typed policy, including current group IDs.
+func (c *Client) GetGroupPolicy(ctx context.Context, clientID, id string) (*GroupPolicy, error) {
+	var policy GroupPolicy
+	err := c.doJSON(ctx, http.MethodGet, c.authzPath(clientID, "/policy/group/"+url.PathEscape(id)), nil, &policy)
+	return &policy, err
+}
+
+// GetScopePermission hydrates the associations omitted by Keycloak's typed GET.
+// Resource names are the underlying group UUIDs; resource _ids are Authz IDs
+// and must not be sent back as group IDs in an update.
+func (c *Client) GetScopePermission(ctx context.Context, clientID, id string) (*ScopePermission, error) {
+	var permission ScopePermission
+	if err := c.doJSON(ctx, http.MethodGet, c.authzPath(clientID, "/permission/scope/"+url.PathEscape(id)), nil, &permission); err != nil {
+		return nil, err
+	}
+	for _, association := range []struct {
+		suffix string
+		target *[]string
+		useID  bool
+	}{
+		{"resources", &permission.Resources, false}, {"scopes", &permission.Scopes, false}, {"associatedPolicies", &permission.Policies, true},
+	} {
+		var values []authzNamed
+		if err := c.doJSON(ctx, http.MethodGet, c.authzPath(clientID, "/policy/"+url.PathEscape(id)+"/"+association.suffix), nil, &values); err != nil {
+			return nil, err
+		}
+		*association.target = nil
+		for _, value := range values {
+			if association.useID {
+				*association.target = append(*association.target, value.ID)
+			} else {
+				*association.target = append(*association.target, value.Name)
+			}
+		}
+	}
+	// Keycloak represents a permission over all objects with the type-level
+	// resource (for example name "Users"). The write representation omits
+	// Resources for that same grant; normalize the server's read representation.
+	if len(permission.Resources) == 1 && permission.Resources[0] == permission.ResourceType {
+		permission.Resources = nil
+	}
+	return &permission, nil
+}
+
+// EnsureGroupPolicy upgrades existing policies and repairs changed group IDs.
+// Looking up by name each time avoids trusting IDs from stale controller status.
+func (c *Client) EnsureGroupPolicy(ctx context.Context, clientID string, desired GroupPolicy) (string, bool, error) {
+	desired.Type, desired.Logic, desired.DecisionStrategy = "group", "POSITIVE", "UNANIMOUS"
+	id, err := c.FindPolicyByName(ctx, clientID, desired.Name)
+	if err != nil {
+		return "", false, err
+	}
+	if id == "" {
+		id, err = c.CreateGroupPolicy(ctx, clientID, desired)
+		if !IsConflict(err) {
+			return id, err == nil, err
+		}
+		id, err = c.FindPolicyByName(ctx, clientID, desired.Name)
+		if err != nil {
+			return "", false, err
+		}
+	}
+	if id == "" {
+		return "", false, fmt.Errorf("policy %q not found after create conflict", desired.Name)
+	}
+	current, err := c.GetGroupPolicy(ctx, clientID, id)
+	if err != nil {
+		return id, false, err
+	}
+	equal := current.Type == desired.Type && current.Logic == desired.Logic && current.DecisionStrategy == desired.DecisionStrategy && len(current.Groups) == len(desired.Groups)
+	for _, g := range desired.Groups {
+		equal = equal && slices.Contains(current.Groups, g)
+	}
+	if equal {
+		return id, false, nil
+	}
+	desired.ID = id
+	err = c.doJSON(ctx, http.MethodPut, c.authzPath(clientID, "/policy/group/"+url.PathEscape(id)), desired, nil)
+	return id, err == nil, err
+}
+
+// EnsureScopePermission converges all managed associations, including removing
+// obsolete manage-members grants, without stamping a mutation on unchanged reads.
+func (c *Client) EnsureScopePermission(ctx context.Context, clientID string, desired ScopePermission) (string, bool, error) {
+	desired.Type, desired.Logic, desired.DecisionStrategy = "scope", "POSITIVE", "UNANIMOUS"
+	if desired.Resources == nil {
+		desired.Resources = []string{}
+	}
+	id, err := c.FindPermissionByName(ctx, clientID, desired.Name)
+	if err != nil {
+		return "", false, err
+	}
+	if id == "" {
+		id, err = c.CreateScopePermission(ctx, clientID, desired)
+		if !IsConflict(err) {
+			return id, err == nil, err
+		}
+		id, err = c.FindPermissionByName(ctx, clientID, desired.Name)
+		if err != nil {
+			return "", false, err
+		}
+	}
+	if id == "" {
+		return "", false, fmt.Errorf("permission %q not found after create conflict", desired.Name)
+	}
+	current, err := c.GetScopePermission(ctx, clientID, id)
+	if err != nil {
+		return id, false, err
+	}
+	if current.Type == desired.Type && current.Logic == desired.Logic && current.DecisionStrategy == desired.DecisionStrategy && current.ResourceType == desired.ResourceType && stringSetEqual(current.Resources, desired.Resources) && stringSetEqual(current.Scopes, desired.Scopes) && stringSetEqual(current.Policies, desired.Policies) {
+		return id, false, nil
+	}
+	desired.ID = id
+	err = c.doJSON(ctx, http.MethodPut, c.authzPath(clientID, "/permission/scope/"+url.PathEscape(id)), desired, nil)
+	return id, err == nil, err
+}
+
+func stringSetEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, value := range a {
+		if !slices.Contains(b, value) {
+			return false
+		}
+	}
+	return true
+}
+
+// ListScopePermissions returns the complete matching scope permissions. Keycloak
+// searches names by substring and paginates, so exact prefix/type filtering and
+// every page are required before this list can define shared authorization.
+func (c *Client) ListScopePermissions(ctx context.Context, clientID, prefix string) ([]ScopePermission, error) {
+	const pageSize = 100
+	var out []ScopePermission
+	for first := 0; ; first += pageSize {
+		query := url.Values{"name": {prefix}, "first": {strconv.Itoa(first)}, "max": {strconv.Itoa(pageSize)}}
+		var page []ScopePermission
+		if err := c.doJSON(ctx, http.MethodGet, c.authzPath(clientID, "/permission?"+query.Encode()), nil, &page); err != nil {
+			return nil, err
+		}
+		for _, permission := range page {
+			if permission.Type != "scope" || !strings.HasPrefix(permission.Name, prefix) {
+				continue
+			}
+			current, err := c.GetScopePermission(ctx, clientID, permission.ID)
+			if IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, *current)
+		}
+		if len(page) < pageSize {
+			return out, nil
+		}
+	}
 }
