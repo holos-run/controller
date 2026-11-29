@@ -18,6 +18,20 @@ type OrganizationRobot struct {
 	// Description is the free-text field (Quay allows up to 255 chars). The
 	// controller stores its opaque ownership token here.
 	Description string `json:"description,omitempty"`
+	// Token is the robot's password, which Quay returns to an organization
+	// administrator (or a superuser) on GET. It is secret material: callers
+	// write it only to the Secret it is delivered to and never log it or put it
+	// in status, events or errors.
+	Token string `json:"token,omitempty"`
+}
+
+// String redacts Token so a robot printed with %v or %+v never leaks it.
+func (r OrganizationRobot) String() string {
+	token := ""
+	if r.Token != "" {
+		token = "<redacted>"
+	}
+	return "{Name:" + r.Name + " Description:" + r.Description + " Token:" + token + "}"
 }
 
 // createOrganizationRobotRequest is the PUT
