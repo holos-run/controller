@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 
@@ -69,6 +70,10 @@ type UserClient interface {
 	// SetUserPassword sets the user's password, marked temporary when the user
 	// must choose a new one at the next login.
 	SetUserPassword(ctx context.Context, userID, password string, temporary bool) error
+
+	// SetUserNames sets the non-empty first and last name on the user, leaving
+	// every other field of the Keycloak user as it is.
+	SetUserNames(ctx context.Context, userID string, names keycloak.UserNames) error
 }
 
 // UserClientFactory builds a UserClient from a resolved Keycloak credential, the
@@ -205,7 +210,7 @@ func (r *UserReconciler) reconcileCreate(ctx context.Context, logger logr.Logger
 	// A new Keycloak user has no password yet, whatever an earlier user of this
 	// email had, so the password is set again.
 	user.Status.AppliedPasswordHash = ""
-	return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, userID, true, pw, ReasonCreated,
+	return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, userID, nil, pw, ReasonCreated,
 		fmt.Sprintf("created Keycloak user %q", user.Spec.Email))
 }
 
@@ -224,7 +229,7 @@ func (r *UserReconciler) reconcileExisting(ctx context.Context, logger logr.Logg
 		if user.Status.Adopted {
 			reason = ReasonAdopted
 		}
-		return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, existing.ID, false, pw, reason,
+		return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, existing.ID, existing, pw, reason,
 			fmt.Sprintf("reconciled Keycloak user %q", user.Spec.Email))
 	}
 
@@ -233,7 +238,7 @@ func (r *UserReconciler) reconcileExisting(ctx context.Context, logger logr.Logg
 		user.Status.Adopted = true
 		user.Status.UserID = existing.ID
 		user.Status.AppliedPasswordHash = ""
-		return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, existing.ID, false, pw, ReasonAdopted,
+		return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, existing.ID, existing, pw, ReasonAdopted,
 			fmt.Sprintf("adopted existing Keycloak user %q", user.Spec.Email))
 	}
 
@@ -242,7 +247,8 @@ func (r *UserReconciler) reconcileExisting(ctx context.Context, logger logr.Logg
 }
 
 // desiredUser builds the Keycloak user representation to create. The username
-// defaults to the email when spec.username is empty. EmailVerified is set true so
+// defaults to the email when spec.username is empty. The first and last name
+// are sent only when set in spec. EmailVerified is set true so
 // the realm's first-broker-login Trust Email flow can auto-link without a
 // verification step; the realm/IdP half of that flow is owned by the
 // platform realm config, not this CR.
@@ -254,6 +260,8 @@ func (r *UserReconciler) desiredUser(user *keycloakv1alpha1.User) keycloak.User 
 	return keycloak.User{
 		Username:      username,
 		Email:         user.Spec.Email,
+		FirstName:     user.Spec.FirstName,
+		LastName:      user.Spec.LastName,
 		Enabled:       true,
 		EmailVerified: true,
 	}
@@ -268,29 +276,30 @@ func (r *UserReconciler) userReplaced(ctx context.Context, logger logr.Logger, u
 	return r.recordConflict(ctx, logger, user, message)
 }
 
-// reconcileSideEffectsThenSucceed ensures the IdP federated-identity link and
-// the password from passwordSecretRef, then marks the resource Ready. It is the single funnel every success path runs so
-// side effects are applied only after the user itself exists. extraChanged is set
-// when an ownership/managed-set status field changed so a steady-state reconcile
+// reconcileSideEffectsThenSucceed ensures the IdP federated-identity link, the
+// password from passwordSecretRef and the first and last name, then marks the
+// resource Ready. It is the single funnel every success path runs so side
+// effects are applied only after the user itself exists. existing is the
+// Keycloak user as read, or nil when this reconcile just created it (with the
+// names already in the create). The names step runs last, so a name Keycloak
+// refuses never holds back the link or the password. extraChanged is set when
+// an ownership/managed-set status field changed so a steady-state reconcile
 // still persists it.
-func (r *UserReconciler) reconcileSideEffectsThenSucceed(ctx context.Context, logger logr.Logger, kc UserClient, user *keycloakv1alpha1.User, userID string, created bool, pw *desiredPassword, reason, message string) (ctrl.Result, error) {
+func (r *UserReconciler) reconcileSideEffectsThenSucceed(ctx context.Context, logger logr.Logger, kc UserClient, user *keycloakv1alpha1.User, userID string, existing *keycloak.User, pw *desiredPassword, reason, message string) (ctrl.Result, error) {
+	created := existing == nil
 	beforeUserID := user.Status.UserID
 	beforeIDP := user.Status.ManagedIdentityProvider
 	beforePassword := user.Status.AppliedPasswordHash
 
 	idpMutated, err := r.reconcileIdentityProviderLink(ctx, kc, user, userID)
 	if err != nil {
-		if created {
-			r.stampMutation(user)
-		}
+		r.stampSideEffects(user, created || idpMutated, false)
 		return r.fail(ctx, user, err)
 	}
 
 	passwordMutated, err := r.reconcilePassword(ctx, kc, user, userID, pw)
 	if err != nil {
-		if created || idpMutated {
-			r.stampMutation(user)
-		}
+		r.stampSideEffects(user, created || idpMutated, false)
 		var rejected *errPasswordRejected
 		if errors.As(err, &rejected) {
 			return r.passwordRejected(ctx, user, rejected)
@@ -298,23 +307,95 @@ func (r *UserReconciler) reconcileSideEffectsThenSucceed(ctx context.Context, lo
 		return r.fail(ctx, user, err)
 	}
 
+	namesMutated, err := r.reconcileNames(ctx, kc, user, existing)
+	if err != nil {
+		r.stampSideEffects(user, created || idpMutated, passwordMutated)
+		if errors.Is(err, errNamesRejected) {
+			return r.namesRejected(ctx, user)
+		}
+		return r.fail(ctx, user, err)
+	}
+
 	extraChanged := beforeUserID != user.Status.UserID ||
 		beforeIDP != user.Status.ManagedIdentityProvider ||
 		beforePassword != user.Status.AppliedPasswordHash
+	r.stampSideEffects(user, created || idpMutated || namesMutated, passwordMutated)
+	now := metav1.Now()
+	user.Status.LastValidatedTime = &now
+	return r.succeed(ctx, logger, user, reason, message, extraChanged)
+}
+
+// stampSideEffects stamps the mutations a reconcile completed. mutated covers
+// a create, an IdP link change or a names change, stamped by stampMutation
+// (SpecChange or DriftRemediation). A password set from its Secret follows
+// declared state, even when the Secret changed without a new User generation,
+// so on its own it is a SpecChange and not drift.
+func (r *UserReconciler) stampSideEffects(user *keycloakv1alpha1.User, mutated, passwordMutated bool) {
 	switch {
-	case created || idpMutated:
+	case mutated:
 		r.stampMutation(user)
 	case passwordMutated:
-		// A password set from its Secret follows declared state, even when the
-		// Secret changed without a new User generation, so it is a SpecChange
-		// and not drift.
 		now := metav1.Now()
 		user.Status.LastMutatedTime = &now
 		user.Status.LastMutationReason = keycloakv1alpha1.MutationReasonSpecChange
 	}
-	now := metav1.Now()
-	user.Status.LastValidatedTime = &now
-	return r.succeed(ctx, logger, user, reason, message, extraChanged)
+}
+
+// errNamesRejected reports that Keycloak refused the first or last name with a
+// 400, typically because the realm's user profile does not allow it. It
+// carries no Keycloak response.
+var errNamesRejected = errors.New("first or last name rejected by Keycloak")
+
+// namesRejected records that Keycloak refused spec.firstName or spec.lastName
+// (reason NamesRejected). Retrying with backoff cannot help until the User
+// changes, so it does not return an error: it tries again at the steady-state
+// resync. It writes status, so mutations stamped before the rejection are
+// kept, and emits a Warning only on a condition change.
+func (r *UserReconciler) namesRejected(ctx context.Context, user *keycloakv1alpha1.User) (ctrl.Result, error) {
+	message := fmt.Sprintf("Keycloak rejected the first or last name of user %q; set names the realm's user profile accepts", user.Spec.Email)
+	if markNotReady(&user.Status.Conditions, ReasonNamesRejected, message, user.Generation) {
+		r.Recorder.Event(user, corev1.EventTypeWarning, ReasonNamesRejected, message)
+	}
+	if err := r.updateStatus(ctx, user); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: keycloakExternalResourceResync}, nil
+}
+
+// reconcileNames sets spec.firstName and spec.lastName on an existing Keycloak
+// user whose values differ, reporting whether it changed Keycloak. A 400 from
+// Keycloak is returned as errNamesRejected, with Keycloak's response logged at
+// debug level only; any other failure is returned as is, for backoff. A name
+// omitted from spec is left as it is in Keycloak, never cleared, so a name the
+// user entered on Keycloak's profile form survives. A user this reconcile just
+// created (existing nil) got its names in the create and needs no update.
+// Whether the change follows a spec edit or heals drift made in Keycloak is
+// decided by the caller's mutation stamp.
+func (r *UserReconciler) reconcileNames(ctx context.Context, kc UserClient, user *keycloakv1alpha1.User, existing *keycloak.User) (bool, error) {
+	if existing == nil {
+		return false, nil
+	}
+	var names keycloak.UserNames
+	if user.Spec.FirstName != "" && user.Spec.FirstName != existing.FirstName {
+		names.FirstName = user.Spec.FirstName
+	}
+	if user.Spec.LastName != "" && user.Spec.LastName != existing.LastName {
+		names.LastName = user.Spec.LastName
+	}
+	if names == (keycloak.UserNames{}) {
+		return false, nil
+	}
+	err := kc.SetUserNames(ctx, existing.ID, names)
+	recordKeycloakAPI(opSetUserNames, err)
+	if err != nil {
+		var apiErr *keycloak.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest {
+			log.FromContext(ctx).V(1).Info("Keycloak rejected a first or last name", "email", user.Spec.Email, "response", apiErr.Message)
+			return false, errNamesRejected
+		}
+		return false, fmt.Errorf("setting first and last name on Keycloak user %q: %w", user.Spec.Email, err)
+	}
+	return true, nil
 }
 
 // reconcileIdentityProviderLink ensures the federated-identity link declared in

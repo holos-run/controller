@@ -110,6 +110,36 @@ type UserSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="username is immutable"
 	Username string `json:"username,omitempty"`
 
+	// FirstName optionally sets the Keycloak user's first name. The realm's
+	// user profile may require a first and a last name; a user without them is
+	// stopped at Keycloak's profile form on first sign-in, so set both for a
+	// sign-in that must not stop at a form. The name is set when the
+	// controller creates or adopts the user, and set again whenever the
+	// Keycloak value differs, so an edit here or a change made in Keycloak is
+	// corrected to this value. Omitted or removed, the controller leaves the
+	// Keycloak first name as it is and never clears it, so a name the user
+	// entered on the profile form is kept. It may not start or end with
+	// whitespace. A name Keycloak refuses on an existing user, for example one
+	// its user profile does not allow, sets Ready=False with reason
+	// NamesRejected after the identity provider link and the password are
+	// applied, and is tried again at the next resync.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:XValidation:rule="self == self.trim()",message="firstName may not start or end with whitespace"
+	FirstName string `json:"firstName,omitempty"`
+
+	// LastName optionally sets the Keycloak user's last name. It behaves as
+	// firstName does: set at create or adoption, corrected when the Keycloak
+	// value differs, left as it is in Keycloak when omitted or removed, no
+	// leading or trailing whitespace, and reason NamesRejected when Keycloak
+	// refuses it.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:XValidation:rule="self == self.trim()",message="lastName may not start or end with whitespace"
+	LastName string `json:"lastName,omitempty"`
+
 	// InstanceRef references the Instance this user is provisioned in. A
 	// cross-namespace reference (Namespace set to a different namespace) is gated
 	// by a security.holos.run ReferenceGrant in the instance's namespace. It is

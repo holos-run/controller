@@ -1514,3 +1514,389 @@ func TestUserPasswordRecreatedUserGetsPassword(t *testing.T) {
 		t.Errorf("SetUserPassword calls = %d, want 2", n)
 	}
 }
+
+// createNamedUser creates a User in ns with the given names.
+func createNamedUser(t *testing.T, ctx context.Context, ns, name, firstName, lastName string, adopt bool) client.ObjectKey {
+	t.Helper()
+	user := &keycloakv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+		Spec: keycloakv1alpha1.UserSpec{
+			Email:       name + "@example.com",
+			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
+			FirstName:   firstName,
+			LastName:    lastName,
+			Adopt:       adopt,
+		},
+	}
+	if err := shared.k8sClient.Create(ctx, user); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	return client.ObjectKeyFromObject(user)
+}
+
+// namesNamespace prepares a namespace with a credential and a Ready Instance.
+func namesNamespace(t *testing.T, ctx context.Context, ns string) {
+	t.Helper()
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+}
+
+func assertUserNames(t *testing.T, fake *fakeClient, email, wantFirst, wantLast string) {
+	t.Helper()
+	if first, last := fake.userNames(email); first != wantFirst || last != wantLast {
+		t.Errorf("Keycloak names of %s = (%q, %q), want (%q, %q)", email, first, last, wantFirst, wantLast)
+	}
+}
+
+func TestUserNamesSetAtCreate(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-names-create"
+	namesNamespace(t, ctx, ns)
+
+	key := createNamedUser(t, ctx, ns, "nina", "Nina", "Example", false)
+	fake := newFakeClient()
+	r, _ := newUserReconciler(fake, ns)
+	reconcileUserToSteady(t, ctx, r, key)
+
+	got := getUser(t, ctx, key)
+	if status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady); status != metav1.ConditionTrue || reason != ReasonCreated {
+		t.Fatalf("Ready = (%v, %v), want (True, %s)", status, reason, ReasonCreated)
+	}
+	assertUserNames(t, fake, "nina@example.com", "Nina", "Example")
+	if n := fake.setUserNamesCalls(); n != 0 {
+		t.Errorf("SetUserNames calls = %d, want 0: the names go in the create", n)
+	}
+
+	// A steady reconcile leaves names already in place alone.
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("steady reconcile: %v", err)
+	}
+	if n := fake.setUserNamesCalls(); n != 0 {
+		t.Errorf("SetUserNames calls after steady reconcile = %d, want 0", n)
+	}
+}
+
+func TestUserNamesSpecChangeUpdatesKeycloak(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-names-change"
+	namesNamespace(t, ctx, ns)
+
+	key := createNamedUser(t, ctx, ns, "oscar", "Oscar", "Example", false)
+	fake := newFakeClient()
+	r, _ := newUserReconciler(fake, ns)
+	reconcileUserToSteady(t, ctx, r, key)
+	first := getUser(t, ctx, key)
+	firstMutated := first.Status.LastMutatedTime.DeepCopy()
+
+	time.Sleep(time.Second + 100*time.Millisecond)
+	first.Spec.FirstName = "Oskar"
+	if err := shared.k8sClient.Update(ctx, first); err != nil {
+		t.Fatalf("update user spec: %v", err)
+	}
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (names change): %v", err)
+	}
+	assertUserNames(t, fake, "oscar@example.com", "Oskar", "Example")
+	if n := fake.setUserNamesCalls(); n != 1 {
+		t.Errorf("SetUserNames calls = %d, want 1", n)
+	}
+	got := getUser(t, ctx, key)
+	if got.Status.LastMutatedTime == nil || !got.Status.LastMutatedTime.After(firstMutated.Time) {
+		t.Errorf("lastMutatedTime = %v, want after %v", got.Status.LastMutatedTime, firstMutated)
+	}
+	if got.Status.LastMutationReason != keycloakv1alpha1.MutationReasonSpecChange {
+		t.Errorf("lastMutationReason = %q, want %q", got.Status.LastMutationReason, keycloakv1alpha1.MutationReasonSpecChange)
+	}
+	if got.Status.LastDriftTime != nil {
+		t.Errorf("lastDriftTime = %v, want nil for a spec change", got.Status.LastDriftTime)
+	}
+}
+
+func TestUserNamesDriftCorrected(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-names-drift"
+	namesNamespace(t, ctx, ns)
+
+	key := createNamedUser(t, ctx, ns, "pia", "Pia", "Example", false)
+	fake := newFakeClient()
+	r, _ := newUserReconciler(fake, ns)
+	reconcileUserToSteady(t, ctx, r, key)
+
+	// Someone changes both names in Keycloak.
+	fake.setUserNamesDirect("pia@example.com", "Changed", "Elsewhere")
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (drift): %v", err)
+	}
+	assertUserNames(t, fake, "pia@example.com", "Pia", "Example")
+	got := getUser(t, ctx, key)
+	if got.Status.LastMutationReason != keycloakv1alpha1.MutationReasonDriftRemediation {
+		t.Errorf("lastMutationReason = %q, want %q", got.Status.LastMutationReason, keycloakv1alpha1.MutationReasonDriftRemediation)
+	}
+	if got.Status.LastDriftTime == nil || !got.Status.LastDriftTime.Equal(got.Status.LastMutatedTime) {
+		t.Errorf("lastDriftTime = %v, lastMutatedTime = %v; want the same instant", got.Status.LastDriftTime, got.Status.LastMutatedTime)
+	}
+}
+
+func TestUserNamesRemovedLeavesKeycloak(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-names-removed"
+	namesNamespace(t, ctx, ns)
+
+	key := createNamedUser(t, ctx, ns, "quinn", "Quinn", "Example", false)
+	fake := newFakeClient()
+	r, _ := newUserReconciler(fake, ns)
+	reconcileUserToSteady(t, ctx, r, key)
+
+	got := getUser(t, ctx, key)
+	got.Spec.FirstName = ""
+	got.Spec.LastName = ""
+	if err := shared.k8sClient.Update(ctx, got); err != nil {
+		t.Fatalf("update user spec: %v", err)
+	}
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (names removed): %v", err)
+	}
+	assertUserNames(t, fake, "quinn@example.com", "Quinn", "Example")
+
+	// A name entered later in Keycloak, on the profile form, is kept too.
+	fake.setUserNamesDirect("quinn@example.com", "Q", "Typed")
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (after profile edit): %v", err)
+	}
+	assertUserNames(t, fake, "quinn@example.com", "Q", "Typed")
+	if n := fake.setUserNamesCalls(); n != 0 {
+		t.Errorf("SetUserNames calls = %d, want 0 once names are removed from spec", n)
+	}
+	if status, _, _ := conditionStatus(getUser(t, ctx, key).Status.Conditions, ConditionReady); status != metav1.ConditionTrue {
+		t.Errorf("Ready = %v, want True", status)
+	}
+}
+
+func TestUserWithoutNamesUnchanged(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-names-none"
+	namesNamespace(t, ctx, ns)
+
+	key := createNamedUser(t, ctx, ns, "ruth", "", "", false)
+	fake := newFakeClient()
+	r, _ := newUserReconciler(fake, ns)
+	reconcileUserToSteady(t, ctx, r, key)
+	assertUserNames(t, fake, "ruth@example.com", "", "")
+
+	// The user fills in Keycloak's profile form at first sign-in.
+	fake.setUserNamesDirect("ruth@example.com", "Ruth", "Typed")
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	assertUserNames(t, fake, "ruth@example.com", "Ruth", "Typed")
+	if n := fake.setUserNamesCalls(); n != 0 {
+		t.Errorf("SetUserNames calls = %d, want 0 for a User without names", n)
+	}
+	got := getUser(t, ctx, key)
+	if got.Status.LastDriftTime != nil {
+		t.Errorf("lastDriftTime = %v, want nil: unmanaged names are not drift", got.Status.LastDriftTime)
+	}
+}
+
+func TestUserNamesAdoptSetsNames(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-names-adopt"
+	namesNamespace(t, ctx, ns)
+
+	fake := newFakeClient()
+	existingID := fake.seedUser("sam@example.com")
+	// The existing user already has the desired last name but no first name.
+	fake.setUserNamesDirect("sam@example.com", "", "Example")
+	key := createNamedUser(t, ctx, ns, "sam", "Sam", "Example", true)
+	r, _ := newUserReconciler(fake, ns)
+	reconcileUserToSteady(t, ctx, r, key)
+
+	got := getUser(t, ctx, key)
+	if status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady); status != metav1.ConditionTrue || reason != ReasonAdopted {
+		t.Fatalf("Ready = (%v, %v), want (True, %s)", status, reason, ReasonAdopted)
+	}
+	if got.Status.UserID != existingID {
+		t.Fatalf("status.UserID = %q, want adopted %q", got.Status.UserID, existingID)
+	}
+	assertUserNames(t, fake, "sam@example.com", "Sam", "Example")
+	if n := fake.setUserNamesCalls(); n != 1 {
+		t.Errorf("SetUserNames calls = %d, want 1", n)
+	}
+	if fake.createUserCount != 0 {
+		t.Errorf("adoption created a user")
+	}
+	if got.Status.LastMutatedTime == nil || got.Status.LastMutationReason != keycloakv1alpha1.MutationReasonSpecChange {
+		t.Errorf("mutation status = (%v, %q), want a time with %q", got.Status.LastMutatedTime, got.Status.LastMutationReason, keycloakv1alpha1.MutationReasonSpecChange)
+	}
+}
+
+func TestUserNamesMaxLength(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-names-maxlen"
+	namesNamespace(t, ctx, ns)
+
+	for _, tc := range []struct {
+		name        string
+		first, last string
+		wantErr     bool
+	}{
+		{name: "max-ok", first: strings.Repeat("a", 255), last: strings.Repeat("b", 255)},
+		{name: "first-too-long", first: strings.Repeat("a", 256), wantErr: true},
+		{name: "last-too-long", last: strings.Repeat("b", 256), wantErr: true},
+		{name: "inner-space-ok", first: "Mary Ann", last: "van Example"},
+		{name: "first-leading-space", first: " Ann", wantErr: true},
+		{name: "first-trailing-space", first: "Ann ", wantErr: true},
+		{name: "last-trailing-newline", last: "Example\n", wantErr: true},
+		{name: "last-leading-tab", last: "\tExample", wantErr: true},
+	} {
+		user := &keycloakv1alpha1.User{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: tc.name},
+			Spec: keycloakv1alpha1.UserSpec{
+				Email:       tc.name + "@example.com",
+				InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
+				FirstName:   tc.first,
+				LastName:    tc.last,
+			},
+		}
+		err := shared.k8sClient.Create(ctx, user)
+		if tc.wantErr && err == nil {
+			t.Errorf("%s: create accepted, want a validation error", tc.name)
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("%s: create rejected: %v", tc.name, err)
+		}
+	}
+}
+
+// seedNamesDriftedUser adopts an existing Keycloak user whose names differ
+// from the User's, with an IdP link and a password, so the first reconcile has
+// every side effect to apply.
+func seedNamesDriftedUser(t *testing.T, ctx context.Context, ns, name string, fake *fakeClient) client.ObjectKey {
+	t.Helper()
+	createIgnoreExists(t, ctx, newPasswordSecret(ns, name+"-password", "", placeholderPassword))
+	fake.seedUser(name + "@example.com")
+	user := &keycloakv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+		Spec: keycloakv1alpha1.UserSpec{
+			Email:       name + "@example.com",
+			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
+			FirstName:   "Wanted",
+			LastName:    "Example",
+			Adopt:       true,
+			IdentityProviderLink: &keycloakv1alpha1.IdentityProviderLink{
+				Alias:  "corp-oidc",
+				UserID: "upstream-" + name,
+			},
+			PasswordSecretRef: &keycloakv1alpha1.PasswordSecretReference{Name: name + "-password"},
+		},
+	}
+	if err := shared.k8sClient.Create(ctx, user); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	return client.ObjectKeyFromObject(user)
+}
+
+func TestUserNamesRejected(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-names-rejected"
+	namesNamespace(t, ctx, ns)
+
+	fake := newFakeClient()
+	const keycloakHint = "error-person-name-invalid-character"
+	fake.setUserNamesErr = &keycloak.APIError{StatusCode: http.StatusBadRequest, Method: http.MethodPut, Path: "/users/x", Message: keycloakHint}
+	key := seedNamesDriftedUser(t, ctx, ns, "tess", fake)
+	r, recorder := newUserReconciler(fake, ns)
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (finalizer): %v", err)
+	}
+	result, err := reconcileUser(ctx, r, key)
+	if err != nil {
+		t.Fatalf("a rejected name must not return an error for backoff, got %v", err)
+	}
+	if result.RequeueAfter != keycloakExternalResourceResync {
+		t.Errorf("RequeueAfter = %v, want the resync %v", result.RequeueAfter, keycloakExternalResourceResync)
+	}
+
+	got := getUser(t, ctx, key)
+	status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady)
+	if status != metav1.ConditionFalse || reason != ReasonNamesRejected {
+		t.Errorf("Ready = (%v, %v), want (False, %s)", status, reason, ReasonNamesRejected)
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionReady)
+	if cond != nil && strings.Contains(cond.Message, keycloakHint) {
+		t.Errorf("condition message carries Keycloak's response: %q", cond.Message)
+	}
+	// The link and the password still applied, and their stamp persisted.
+	if !fake.federated(got.Status.UserID, "corp-oidc") {
+		t.Errorf("IdP link not created when the names were rejected")
+	}
+	if pw, ok := fake.password(got.Status.UserID); !ok || pw.value != placeholderPassword {
+		t.Errorf("password not set when the names were rejected: (%+v, %v)", pw, ok)
+	}
+	if got.Status.AppliedPasswordHash == "" {
+		t.Errorf("appliedPasswordHash not persisted")
+	}
+	if got.Status.LastMutatedTime == nil || got.Status.LastMutationReason != keycloakv1alpha1.MutationReasonSpecChange {
+		t.Errorf("mutation stamp = (%v, %q), want a SpecChange time", got.Status.LastMutatedTime, got.Status.LastMutationReason)
+	}
+	assertEvent(t, recorder, ReasonNamesRejected)
+}
+
+func TestUserNamesKeycloakErrorBacksOff(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-names-error"
+	namesNamespace(t, ctx, ns)
+
+	fake := newFakeClient()
+	fake.setUserNamesErr = &keycloak.APIError{StatusCode: http.StatusInternalServerError, Method: http.MethodPut, Path: "/users/x", Message: "boom"}
+	key := seedNamesDriftedUser(t, ctx, ns, "uma", fake)
+	r, _ := newUserReconciler(fake, ns)
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (finalizer): %v", err)
+	}
+	if _, err := reconcileUser(ctx, r, key); err == nil {
+		t.Fatalf("a non-400 names failure must return an error for backoff")
+	}
+
+	got := getUser(t, ctx, key)
+	status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady)
+	if status != metav1.ConditionFalse || reason != ReasonKeycloakError {
+		t.Errorf("Ready = (%v, %v), want (False, %s)", status, reason, ReasonKeycloakError)
+	}
+	// Partial failure: the IdP link created before the names step is stamped
+	// and persisted with the failure.
+	if !fake.federated(got.Status.UserID, "corp-oidc") {
+		t.Errorf("IdP link not created before the names step")
+	}
+	if got.Status.LastMutatedTime == nil || got.Status.LastMutationReason != keycloakv1alpha1.MutationReasonSpecChange {
+		t.Errorf("mutation stamp = (%v, %q), want the earlier mutations stamped SpecChange", got.Status.LastMutatedTime, got.Status.LastMutationReason)
+	}
+}

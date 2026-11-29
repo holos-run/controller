@@ -150,6 +150,11 @@ const (
 	// The controller does not retry with backoff; it tries again when the
 	// Secret or the User changes, checked at the next resync.
 	ReasonPasswordRejected = "PasswordRejected"
+	// ReasonNamesRejected indicates Keycloak refused a User's firstName or
+	// lastName, typically because the realm's user profile does not allow it.
+	// The controller does not retry with backoff; it tries again at the next
+	// resync, or sooner when the User changes.
+	ReasonNamesRejected = "NamesRejected"
 	// ReasonInstanceMismatch indicates a GroupMembership's instanceRef
 	// does not match the referenced Group's instanceRef after namespace
 	// defaulting, so the reconciler refuses to mutate Keycloak.

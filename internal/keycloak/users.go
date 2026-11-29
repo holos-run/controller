@@ -2,6 +2,7 @@ package keycloak
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 )
@@ -17,6 +18,11 @@ type User struct {
 	// Email is the user's email address — the key first-broker-login auto-links
 	// a federated identity to.
 	Email string `json:"email,omitempty"`
+	// FirstName is the user's given name. Empty is not sent on create, so a
+	// user created without one gets none.
+	FirstName string `json:"firstName,omitempty"`
+	// LastName is the user's family name. Empty is not sent on create.
+	LastName string `json:"lastName,omitempty"`
 	// Enabled reports whether the account may authenticate. No omitempty: a
 	// desired false (a disabled account) must be sent rather than silently
 	// dropped on create/update.
@@ -76,6 +82,47 @@ func (c *Client) findUser(ctx context.Context, field, value string) (*User, erro
 // callers can treat a re-run as idempotent.
 func (c *Client) CreateUser(ctx context.Context, user User) (string, error) {
 	return c.doCreate(ctx, c.adminPath("/users"), user)
+}
+
+// UserNames are the name fields SetUserNames applies. An empty field is left
+// as it is in Keycloak, never cleared.
+type UserNames struct {
+	// FirstName, when non-empty, sets the user's firstName.
+	FirstName string
+	// LastName, when non-empty, sets the user's lastName.
+	LastName string
+}
+
+// SetUserNames sets the non-empty fields of names on the user, losslessly: it
+// fetches the full UserRepresentation via GET /admin/realms/{realm}/users/{id},
+// overwrites only firstName and lastName, and PUTs the whole representation
+// back to the same path. Sending the fetched representation, rather than a
+// sparse one holding only the names, keeps every field the controller does not
+// manage (attributes, required actions, enabled and the rest) as it is, whatever
+// a Keycloak version does with a field a PUT leaves out. The fetched fields are
+// kept as raw JSON so none of them is rewritten on the way through. A missing
+// user is returned as an *APIError reporting IsNotFound.
+//
+// The GET and the PUT are not atomic: a change made to the user between them,
+// such as a required action or the enabled flag, is overwritten with the value
+// read. That window is accepted. The alternative, a sparse PUT of the names
+// alone, dropped attributes on older Keycloak versions, which loses data on
+// every update rather than only in a narrow race.
+func (c *Client) SetUserNames(ctx context.Context, userID string, names UserNames) error {
+	path := c.adminPath("/users/" + url.PathEscape(userID))
+	raw := map[string]json.RawMessage{}
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &raw); err != nil {
+		return err
+	}
+	for key, value := range map[string]string{"firstName": names.FirstName, "lastName": names.LastName} {
+		if value == "" {
+			continue
+		}
+		// Marshaling a string cannot fail.
+		b, _ := json.Marshal(value)
+		raw[key] = b
+	}
+	return c.doJSON(ctx, http.MethodPut, path, raw, nil)
 }
 
 // DeleteUser deletes the user identified by id via

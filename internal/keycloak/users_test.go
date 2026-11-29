@@ -279,3 +279,113 @@ func TestSetUserPasswordErrorOmitsPassword(t *testing.T) {
 		t.Errorf("error %q carries the password", err)
 	}
 }
+
+func TestCreateUserSendsNamesOnlyWhenSet(t *testing.T) {
+	h := &recordingHandler{
+		t: t, wantMethod: http.MethodPost, wantPath: usersBase,
+		status:   http.StatusCreated,
+		location: "https://kc/admin/realms/holos/users/u-new",
+	}
+	c, _ := newTestClient(t, h)
+	if _, err := c.CreateUser(context.Background(), User{Email: "dana@example.com", FirstName: "Dana", LastName: "Example"}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if h.gotBody["firstName"] != "Dana" || h.gotBody["lastName"] != "Example" {
+		t.Errorf("body = %v, want firstName Dana and lastName Example", h.gotBody)
+	}
+
+	h = &recordingHandler{
+		t: t, wantMethod: http.MethodPost, wantPath: usersBase,
+		status:   http.StatusCreated,
+		location: "https://kc/admin/realms/holos/users/u-new",
+	}
+	c, _ = newTestClient(t, h)
+	if _, err := c.CreateUser(context.Background(), User{Email: "erin@example.com"}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if _, ok := h.gotBody["firstName"]; ok {
+		t.Errorf("firstName sent for a user without one: %v", h.gotBody)
+	}
+	if _, ok := h.gotBody["lastName"]; ok {
+		t.Errorf("lastName sent for a user without one: %v", h.gotBody)
+	}
+}
+
+func TestSetUserNamesPreservesUnmanagedFields(t *testing.T) {
+	// The update fetches the full representation, overwrites only the names,
+	// and PUTs it all back, so fields the controller does not manage survive.
+	var putBody map[string]any
+	var putRaw string
+	m := &muxHandler{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){
+		"GET " + usersBase + "/u1": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"u1","username":"alice","email":"alice@example.com","firstName":"Old","lastName":"Name","enabled":true,"emailVerified":true,"createdTimestamp":1764288000123,"requiredActions":["CONFIGURE_TOTP"],"attributes":{"department":["ops"]}}`)
+		},
+		"PUT " + usersBase + "/u1": func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			putRaw = string(body)
+			putBody = decodeJSONObject(t, body)
+			w.WriteHeader(http.StatusNoContent)
+		},
+	}}
+	c, _ := newTestClient(t, m)
+
+	if err := c.SetUserNames(context.Background(), "u1", UserNames{FirstName: "Alice", LastName: "Example"}); err != nil {
+		t.Fatalf("SetUserNames: %v", err)
+	}
+	if putBody["firstName"] != "Alice" || putBody["lastName"] != "Example" {
+		t.Errorf("names = %v %v, want Alice Example", putBody["firstName"], putBody["lastName"])
+	}
+	if putBody["username"] != "alice" || putBody["email"] != "alice@example.com" || putBody["enabled"] != true || putBody["emailVerified"] != true {
+		t.Errorf("unmanaged scalar fields not preserved: %v", putBody)
+	}
+	if ra, ok := putBody["requiredActions"].([]any); !ok || len(ra) != 1 || ra[0] != "CONFIGURE_TOTP" {
+		t.Errorf("requiredActions = %v, want preserved", putBody["requiredActions"])
+	}
+	attrs, ok := putBody["attributes"].(map[string]any)
+	if !ok || attrs["department"] == nil {
+		t.Errorf("attributes = %v, want preserved", putBody["attributes"])
+	}
+	// Fields pass through as raw JSON, so a large number keeps every digit.
+	if !strings.Contains(putRaw, `"createdTimestamp":1764288000123`) {
+		t.Errorf("createdTimestamp not passed through verbatim: %s", putRaw)
+	}
+}
+
+func TestSetUserNamesLeavesEmptyFieldAlone(t *testing.T) {
+	var putBody map[string]any
+	m := &muxHandler{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){
+		"GET " + usersBase + "/u1": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"u1","firstName":"Old","lastName":"Kept"}`)
+		},
+		"PUT " + usersBase + "/u1": func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			putBody = decodeJSONObject(t, body)
+			w.WriteHeader(http.StatusNoContent)
+		},
+	}}
+	c, _ := newTestClient(t, m)
+
+	if err := c.SetUserNames(context.Background(), "u1", UserNames{FirstName: "New"}); err != nil {
+		t.Fatalf("SetUserNames: %v", err)
+	}
+	if putBody["firstName"] != "New" {
+		t.Errorf("firstName = %v, want New", putBody["firstName"])
+	}
+	if putBody["lastName"] != "Kept" {
+		t.Errorf("lastName = %v, want the fetched Kept left alone", putBody["lastName"])
+	}
+}
+
+func TestSetUserNamesNotFound(t *testing.T) {
+	h := &recordingHandler{
+		t: t, wantMethod: http.MethodGet, wantPath: usersBase + "/missing",
+		status:   http.StatusNotFound,
+		respBody: `{"error":"User not found"}`,
+	}
+	c, _ := newTestClient(t, h)
+	if err := c.SetUserNames(context.Background(), "missing", UserNames{FirstName: "X"}); !IsNotFound(err) {
+		t.Errorf("err = %v, want IsNotFound", err)
+	}
+}

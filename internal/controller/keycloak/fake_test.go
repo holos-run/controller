@@ -115,6 +115,11 @@ type fakeClient struct {
 	setPasswordCount int
 	// setPasswordErr, when non-nil, is returned by SetUserPassword.
 	setPasswordErr error
+	// setUserNamesCount counts SetUserNames calls, so a test asserts names
+	// already in place are not written again.
+	setUserNamesCount int
+	// setUserNamesErr, when non-nil, is returned by SetUserNames.
+	setUserNamesErr error
 	// lastUpdateFields records, per clientUUID, the most recent ClientFields passed
 	// to UpdateClientFields, so a test asserts PKCE set/removal on update.
 	lastUpdateFields map[string]keycloak.ClientFields
@@ -618,6 +623,58 @@ func (f *fakeClient) SetUserPassword(ctx context.Context, userID, password strin
 	}
 	f.passwords[userID] = fakePassword{value: password, temporary: temporary}
 	return nil
+}
+
+func (f *fakeClient) SetUserNames(ctx context.Context, userID string, names keycloak.UserNames) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("SetUserNames:" + userID)
+	f.setUserNamesCount++
+	if f.setUserNamesErr != nil {
+		return f.setUserNamesErr
+	}
+	for _, u := range f.users {
+		if u.ID != userID {
+			continue
+		}
+		// Like the real client, an empty field is left as it is.
+		if names.FirstName != "" {
+			u.FirstName = names.FirstName
+		}
+		if names.LastName != "" {
+			u.LastName = names.LastName
+		}
+		return nil
+	}
+	return &keycloak.APIError{StatusCode: http.StatusNotFound, Method: http.MethodPut, Path: "/users/" + userID, Message: "user not found"}
+}
+
+// userNames returns the first and last name the user with email has in the
+// fake Keycloak.
+func (f *fakeClient) userNames(email string) (first, last string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if u, ok := f.users[email]; ok {
+		return u.FirstName, u.LastName
+	}
+	return "", ""
+}
+
+// setUserNamesDirect overwrites the user's names without a SetUserNames call,
+// simulating an edit made in Keycloak (by an admin or the profile form).
+func (f *fakeClient) setUserNamesDirect(email, first, last string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if u, ok := f.users[email]; ok {
+		u.FirstName, u.LastName = first, last
+	}
+}
+
+// setUserNamesCalls returns how many times SetUserNames was called.
+func (f *fakeClient) setUserNamesCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.setUserNamesCount
 }
 
 // password returns the password last set for userID and whether one was set.
