@@ -144,6 +144,9 @@ type OrgClient interface {
 	// DeletePrototypeIfExists deletes the prototype, treating an already-absent
 	// prototype as success (idempotent).
 	DeletePrototypeIfExists(ctx context.Context, org, prototypeID string) error
+	// RegenerateOrganizationRobotToken replaces a robot's token, so a copy of
+	// a withdrawn robot Secret stops working.
+	RegenerateOrganizationRobotToken(ctx context.Context, org, shortname string) (*quay.OrganizationRobot, error)
 	// CreateUserPrototype creates an org default-permission prototype delegating
 	// role to a user, here the spec.robot robot "<org>+<shortname>".
 	CreateUserPrototype(ctx context.Context, org, role, delegateUser string) (*quay.Prototype, error)
@@ -264,6 +267,20 @@ func (r *OrganizationReconciler) Reconcile(ctx context.Context, req ctrl.Request
 // reconcileNormal resolves the credential, creates or adopts the Quay org, and
 // updates status.
 func (r *OrganizationReconciler) reconcileNormal(ctx context.Context, logger logr.Logger, org *quayv1alpha1.Organization) (ctrl.Result, error) {
+	// Withdraw robot Secrets first, with no Quay call, so a removed
+	// spec.robot, a moved secretRef or a withdrawn ReferenceGrant takes the
+	// credential out of the target namespace even when the credential, the
+	// caBundle, Quay, the org or its teams then fail.
+	changed, err := r.withdrawRobotSecrets(ctx, org)
+	if err != nil {
+		return r.robotFailed(ctx, logger, org, &robotError{err: err})
+	}
+	if changed {
+		if err := r.persistStatus(ctx, org); err != nil {
+			return ctrl.Result{}, fmt.Errorf("recording withdrawn robot Secret: %w", err)
+		}
+	}
+
 	cred, err := resolveCredential(ctx, r.APIReader, r.Namespace, org.Spec.CredentialsSecretRef)
 	if err != nil {
 		return r.handleCredentialError(ctx, org, err)
@@ -648,7 +665,7 @@ func (r *OrganizationReconciler) recordConflict(ctx context.Context, logger logr
 		logMessage = "Organization team conflict"
 	}
 	changed := conditionChanged(&org.Status.Conditions, message, org.Generation)
-	changed = changed || extraChanged || org.Status.ObservedGeneration != org.Generation
+	changed = markRobotUnknown(org) || changed || extraChanged || org.Status.ObservedGeneration != org.Generation
 	return ctrlshared.RecordConflict(ctx, r.Recorder, logger, org, reason, message, logMessage, changed, func(ctx context.Context) error {
 		return r.updateStatus(ctx, org)
 	}, metav1.Duration{Duration: quayExternalResourceResync})
@@ -911,7 +928,8 @@ func (r *OrganizationReconciler) handleCredentialError(ctx context.Context, org 
 	if !isMissingCredential(err) {
 		return ctrl.Result{}, err
 	}
-	if changed := markNotReady(&org.Status.Conditions, quayv1alpha1.ReasonCredentialsNotFound, err.Error(), org.Generation); changed {
+	robotChanged := markRobotUnknown(org)
+	if changed := markNotReady(&org.Status.Conditions, quayv1alpha1.ReasonCredentialsNotFound, err.Error(), org.Generation); changed || robotChanged {
 		r.Recorder.Event(org, corev1.EventTypeWarning, quayv1alpha1.ReasonCredentialsNotFound, err.Error())
 		if statusErr := r.updateStatus(ctx, org); statusErr != nil {
 			return ctrl.Result{}, statusErr
@@ -927,6 +945,7 @@ func (r *OrganizationReconciler) handleCredentialError(ctx context.Context, org 
 // returned error already drives the requeue.
 func (r *OrganizationReconciler) fail(ctx context.Context, org *quayv1alpha1.Organization, err error, extraChanged bool) (ctrl.Result, error) {
 	conditionChanged := markNotReady(&org.Status.Conditions, quayv1alpha1.ReasonQuayError, err.Error(), org.Generation)
+	extraChanged = markRobotUnknown(org) || extraChanged
 	if conditionChanged || extraChanged {
 		if conditionChanged {
 			r.Recorder.Event(org, corev1.EventTypeWarning, quayv1alpha1.ReasonQuayError, err.Error())

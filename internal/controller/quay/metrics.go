@@ -75,6 +75,7 @@ const (
 	opListRepositories          = "list_repositories"
 	opListRepositoryPermissions = "list_repository_permissions"
 	opSetRepositoryPermission   = "set_repository_permission"
+	opRegenerateRobotToken      = "regenerate_robot_token"
 )
 
 var (

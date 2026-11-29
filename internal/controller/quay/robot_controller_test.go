@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -17,6 +18,7 @@ import (
 
 	quayv1alpha1 "go.holos.run/controller/api/quay/v1alpha1"
 	securityv1alpha1 "go.holos.run/controller/api/security/v1alpha1"
+	"go.holos.run/controller/internal/quay"
 )
 
 const (
@@ -67,10 +69,17 @@ func newRobotFixture(ctx context.Context, t *testing.T, orgName string) *robotFi
 // without a name.
 func (f *robotFixture) grant(ctx context.Context, t *testing.T, secretName *string) *securityv1alpha1.ReferenceGrant {
 	t.Helper()
+	return f.grantFrom(ctx, t, securityv1alpha1.ReferenceGrantFrom{Group: quayv1alpha1.GroupVersion.Group, Kind: "Organization", Namespace: f.orgNS}, secretName)
+}
+
+// grantFrom creates a ReferenceGrant in the target namespace with the given
+// from entry and a to entry for Secrets (named secretName, or nameless).
+func (f *robotFixture) grantFrom(ctx context.Context, t *testing.T, from securityv1alpha1.ReferenceGrantFrom, secretName *string) *securityv1alpha1.ReferenceGrant {
+	t.Helper()
 	g := &securityv1alpha1.ReferenceGrant{
 		ObjectMeta: metav1.ObjectMeta{Namespace: f.targetNS, GenerateName: "robot-"},
 		Spec: securityv1alpha1.ReferenceGrantSpec{
-			From: []securityv1alpha1.ReferenceGrantFrom{{Group: quayv1alpha1.GroupVersion.Group, Kind: "Organization", Namespace: f.orgNS}},
+			From: []securityv1alpha1.ReferenceGrantFrom{from},
 			To:   []securityv1alpha1.ReferenceGrantTo{{Group: "", Kind: "Secret", Name: secretName}},
 		},
 	}
@@ -218,8 +227,10 @@ func TestRobotDeliveredWithNamedGrant(t *testing.T) {
 	before := len(f.fake.calls)
 	f.mustReconcile(ctx, t)
 	for _, c := range f.fake.calls[before:] {
-		if strings.HasPrefix(c, "SetRepoPerm:") || strings.HasPrefix(c, "CreateUserPrototype:") || strings.HasPrefix(c, "CreatePushRobot:") {
-			t.Errorf("steady reconcile mutated Quay: %s", c)
+		for _, mutating := range []string{"SetRepoPerm:", "CreateUserPrototype:", "UpdatePrototype:", "DeletePrototype:", "CreatePushRobot:", "DeletePushRobot:", "RegeneratePushRobot:"} {
+			if strings.HasPrefix(c, mutating) {
+				t.Errorf("steady reconcile mutated Quay: %s", c)
+			}
 		}
 	}
 
@@ -577,4 +588,267 @@ func TestOrganizationCRDRejectsInvalidRobot(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRobotGrantFromOtherReferrerDoesNotAuthorizeWrite(t *testing.T) {
+	cases := map[string]func(f *robotFixture) securityv1alpha1.ReferenceGrantFrom{
+		"other namespace": func(f *robotFixture) securityv1alpha1.ReferenceGrantFrom {
+			return securityv1alpha1.ReferenceGrantFrom{Group: quayv1alpha1.GroupVersion.Group, Kind: "Organization", Namespace: f.targetNS}
+		},
+		"other kind": func(f *robotFixture) securityv1alpha1.ReferenceGrantFrom {
+			return securityv1alpha1.ReferenceGrantFrom{Group: quayv1alpha1.GroupVersion.Group, Kind: "Repository", Namespace: f.orgNS}
+		},
+		"other group": func(f *robotFixture) securityv1alpha1.ReferenceGrantFrom {
+			return securityv1alpha1.ReferenceGrantFrom{Group: "keycloak.holos.run", Kind: "Organization", Namespace: f.orgNS}
+		},
+	}
+	for name, from := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newRobotFixture(ctx, t, "otherfrom")
+			f.grantFrom(ctx, t, from(f), k8sptr.To(testRobotSecret))
+			f.mustReconcile(ctx, t)
+			assertRobotCondition(t, getOrg(ctx, t, f.key), metav1.ConditionFalse, quayv1alpha1.ReasonRobotSecretNotGranted)
+			if f.secret(ctx, t) != nil {
+				t.Error("a grant for another referrer authorized the write")
+			}
+		})
+	}
+}
+
+// TestRobotSecretWithdrawnWhileReconcileFails withdraws the grant, or moves
+// the Secret, while the rest of the reconcile cannot get past Quay, the
+// credential or the org claim: the Secret must still go, and the token
+// revocation must be recorded for when Quay is reachable.
+func TestRobotSecretWithdrawnWhileReconcileFails(t *testing.T) {
+	failures := map[string]func(ctx context.Context, t *testing.T, f *robotFixture) (restore func()){
+		"Quay error": func(_ context.Context, _ *testing.T, f *robotFixture) func() {
+			f.fake.getErr = &quay.APIError{StatusCode: http.StatusBadGateway, Method: http.MethodGet, Path: "/api/v1/organization/x", Message: "bad gateway"}
+			return func() { f.fake.getErr = nil }
+		},
+		"org conflict": func(_ context.Context, _ *testing.T, f *robotFixture) func() {
+			saved := f.fake.markers[f.key.Name]
+			f.fake.markers[f.key.Name] = "created:00000000-0000-0000-0000-000000000000"
+			return func() { f.fake.markers[f.key.Name] = saved }
+		},
+		"missing credential": func(ctx context.Context, t *testing.T, f *robotFixture) func() {
+			cred := &corev1.Secret{}
+			key := types.NamespacedName{Namespace: f.orgNS, Name: "holos-controller-quay-creds"}
+			if err := shared.k8sClient.Get(ctx, key, cred); err != nil {
+				t.Fatalf("getting credential: %v", err)
+			}
+			if err := shared.k8sClient.Delete(ctx, cred); err != nil {
+				t.Fatalf("deleting credential: %v", err)
+			}
+			return func() {
+				if err := shared.k8sClient.Create(ctx, newCredentialSecret(f.orgNS, "holos-controller-quay-creds")); err != nil {
+					t.Fatalf("restoring credential: %v", err)
+				}
+			}
+		},
+	}
+	for name, fail := range failures {
+		t.Run("grant withdrawn/"+name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newRobotFixture(ctx, t, "failwithdraw")
+			g := f.grant(ctx, t, k8sptr.To(testRobotSecret))
+			f.mustReconcile(ctx, t)
+			delivered, _ := f.fake.robot("failwithdraw", testRobotName)
+			if f.secret(ctx, t) == nil {
+				t.Fatal("Secret not delivered")
+			}
+
+			restore := fail(ctx, t, f)
+			if err := shared.k8sClient.Delete(ctx, g); err != nil {
+				t.Fatalf("deleting ReferenceGrant: %v", err)
+			}
+			_, _ = f.reconcileStable(ctx, t) // fails or conflicts after the withdrawal
+			if f.secret(ctx, t) != nil {
+				t.Fatal("Secret survived a withdrawn grant while the reconcile failed")
+			}
+			org := getOrg(ctx, t, f.key)
+			if org.Status.Robot == nil || !org.Status.Robot.TokenRevocationPending || org.Status.Robot.Delivered {
+				t.Errorf("status.robot = %+v, want tokenRevocationPending recorded", org.Status.Robot)
+			}
+			if f.fake.callsContain("RegeneratePushRobot:failwithdraw+" + testRobotName) {
+				t.Error("token regenerated although the reconcile never reached the robot")
+			}
+
+			// Once the reconcile gets through, the token is regenerated.
+			restore()
+			f.mustReconcile(ctx, t)
+			if !f.fake.callsContain("RegeneratePushRobot:failwithdraw+" + testRobotName) {
+				t.Errorf("token not regenerated after the withdrawal; calls %v", f.fake.calls)
+			}
+			if now, _ := f.fake.robot("failwithdraw", testRobotName); now.Token == delivered.Token {
+				t.Error("withdrawn token still valid")
+			}
+			org = getOrg(ctx, t, f.key)
+			if org.Status.Robot == nil || org.Status.Robot.TokenRevocationPending {
+				t.Errorf("status.robot = %+v, want the revocation cleared", org.Status.Robot)
+			}
+		})
+	}
+
+	t.Run("secretRef moved/Quay error", func(t *testing.T) {
+		ctx := t.Context()
+		f := newRobotFixture(ctx, t, "failmove")
+		f.grant(ctx, t, k8sptr.To(testRobotSecret))
+		f.mustReconcile(ctx, t)
+		restore := failures["Quay error"](ctx, t, f)
+		org := getOrg(ctx, t, f.key)
+		org.Spec.Robot.SecretRef.Name = "quay-push-2"
+		if err := shared.k8sClient.Update(ctx, org); err != nil {
+			t.Fatalf("moving secretRef: %v", err)
+		}
+		if _, err := f.reconcileStable(ctx, t); err == nil {
+			t.Fatal("reconcile succeeded although Quay fails")
+		}
+		if f.secret(ctx, t) != nil {
+			t.Error("old Secret survived a moved secretRef while Quay failed")
+		}
+		restore()
+	})
+
+	t.Run("spec.robot removed/Quay error", func(t *testing.T) {
+		ctx := t.Context()
+		f := newRobotFixture(ctx, t, "failremove")
+		f.grant(ctx, t, k8sptr.To(testRobotSecret))
+		f.mustReconcile(ctx, t)
+		failures["Quay error"](ctx, t, f)
+		org := getOrg(ctx, t, f.key)
+		org.Spec.Robot = nil
+		if err := shared.k8sClient.Update(ctx, org); err != nil {
+			t.Fatalf("removing spec.robot: %v", err)
+		}
+		if _, err := f.reconcileStable(ctx, t); err == nil {
+			t.Fatal("reconcile succeeded although Quay fails")
+		}
+		if f.secret(ctx, t) != nil {
+			t.Error("Secret survived removal of spec.robot while Quay failed")
+		}
+	})
+}
+
+func TestRobotWithdrawnGrantRegeneratesToken(t *testing.T) {
+	ctx := t.Context()
+	f := newRobotFixture(ctx, t, "revoke")
+	g := f.grant(ctx, t, k8sptr.To(testRobotSecret))
+	f.mustReconcile(ctx, t)
+	first, _ := f.fake.robot("revoke", testRobotName)
+
+	if err := shared.k8sClient.Delete(ctx, g); err != nil {
+		t.Fatalf("deleting ReferenceGrant: %v", err)
+	}
+	f.mustReconcile(ctx, t)
+	after, _ := f.fake.robot("revoke", testRobotName)
+	if after.Token == first.Token {
+		t.Fatal("withdrawn token was not regenerated")
+	}
+	org := getOrg(ctx, t, f.key)
+	if org.Status.Robot.TokenRevocationPending || org.Status.Robot.Delivered {
+		t.Errorf("status.robot = %+v after revocation", org.Status.Robot)
+	}
+	// Steady without a grant: no further regeneration.
+	before := len(f.fake.calls)
+	f.mustReconcile(ctx, t)
+	for _, c := range f.fake.calls[before:] {
+		if strings.HasPrefix(c, "RegeneratePushRobot:") {
+			t.Errorf("token regenerated again: %s", c)
+		}
+	}
+
+	// Granted again: the next delivery carries the new token.
+	f.grant(ctx, t, k8sptr.To(testRobotSecret))
+	f.mustReconcile(ctx, t)
+	assertSecretToken(t, f.secret(ctx, t), f.username(), after.Token)
+	if !getOrg(ctx, t, f.key).Status.Robot.Delivered {
+		t.Error("status.robot.delivered not set after delivery")
+	}
+}
+
+func TestRobotMovedSecretRefRegeneratesToken(t *testing.T) {
+	ctx := t.Context()
+	f := newRobotFixture(ctx, t, "revokemove")
+	f.grant(ctx, t, k8sptr.To(testRobotSecret))
+	f.grant(ctx, t, k8sptr.To("quay-push-2"))
+	f.mustReconcile(ctx, t)
+	first, _ := f.fake.robot("revokemove", testRobotName)
+
+	org := getOrg(ctx, t, f.key)
+	org.Spec.Robot.SecretRef.Name = "quay-push-2"
+	if err := shared.k8sClient.Update(ctx, org); err != nil {
+		t.Fatalf("moving secretRef: %v", err)
+	}
+	f.mustReconcile(ctx, t)
+	if !f.fake.callsContain("RegeneratePushRobot:revokemove+" + testRobotName) {
+		t.Fatalf("token not regenerated on move; calls %v", f.fake.calls)
+	}
+	moved := &corev1.Secret{}
+	if err := shared.k8sClient.Get(ctx, types.NamespacedName{Namespace: f.targetNS, Name: "quay-push-2"}, moved); err != nil {
+		t.Fatalf("new Secret not written: %v", err)
+	}
+	now, _ := f.fake.robot("revokemove", testRobotName)
+	if now.Token == first.Token {
+		t.Error("old Secret's token still valid after the move")
+	}
+	assertSecretToken(t, moved, f.username(), now.Token)
+}
+
+func TestRobotStatusPersistedBeforeRobotCreate(t *testing.T) {
+	ctx := t.Context()
+	f := newRobotFixture(ctx, t, "persist")
+	f.grant(ctx, t, k8sptr.To(testRobotSecret))
+	checked := false
+	f.fake.onCreatePushRobot = func() {
+		checked = true
+		org := getOrg(ctx, t, f.key)
+		if org.Status.Robot == nil || org.Status.Robot.Name != f.username() || org.Status.Robot.SecretRef.Name != testRobotSecret {
+			t.Errorf("status.robot not persisted before the robot was created: %+v", org.Status.Robot)
+		}
+	}
+	f.mustReconcile(ctx, t)
+	if !checked {
+		t.Fatal("robot was never created")
+	}
+}
+
+func TestRobotSecretMapRequiresOwnerUID(t *testing.T) {
+	ctx := t.Context()
+	f := newRobotFixture(ctx, t, "mapuid")
+	org := getOrg(ctx, t, f.key)
+	other := makeNamespace(ctx, t)
+	secret := func(annotation string) *corev1.Secret {
+		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Namespace: other, Name: "unrelated",
+			Annotations: map[string]string{robotOwnerAnnotation: annotation},
+		}}
+	}
+	if reqs := f.r.organizationsForRobotSecret(ctx, secret(f.orgNS+"/"+f.key.Name+"/00000000-0000-0000-0000-000000000000")); len(reqs) != 0 {
+		t.Errorf("annotation with a foreign UID enqueued %v", reqs)
+	}
+	if reqs := f.r.organizationsForRobotSecret(ctx, secret(f.orgNS+"/"+f.key.Name)); len(reqs) != 0 {
+		t.Errorf("annotation without a UID enqueued %v", reqs)
+	}
+	if reqs := f.r.organizationsForRobotSecret(ctx, secret(robotOwnerValue(org))); len(reqs) != 1 || reqs[0].NamespacedName != f.key {
+		t.Errorf("annotation with the Organization's UID enqueued %v, want [%v]", reqs, f.key)
+	}
+}
+
+func TestRobotReadyUnknownWhenOrganizationFails(t *testing.T) {
+	ctx := t.Context()
+	f := newRobotFixture(ctx, t, "unknown")
+	f.grant(ctx, t, k8sptr.To(testRobotSecret))
+	f.mustReconcile(ctx, t)
+	assertRobotCondition(t, getOrg(ctx, t, f.key), metav1.ConditionTrue, quayv1alpha1.ReasonRobotReady)
+
+	f.fake.getErr = &quay.APIError{StatusCode: http.StatusBadGateway, Method: http.MethodGet, Path: "/api/v1/organization/unknown", Message: "bad gateway"}
+	if _, err := f.reconcileStable(ctx, t); err == nil {
+		t.Fatal("reconcile succeeded although Quay fails")
+	}
+	assertRobotCondition(t, getOrg(ctx, t, f.key), metav1.ConditionUnknown, quayv1alpha1.ReasonOrganizationNotReady)
+
+	f.fake.getErr = nil
+	f.mustReconcile(ctx, t)
+	assertRobotCondition(t, getOrg(ctx, t, f.key), metav1.ConditionTrue, quayv1alpha1.ReasonRobotReady)
 }

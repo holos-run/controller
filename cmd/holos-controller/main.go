@@ -19,9 +19,12 @@ import (
 	"flag"
 	"os"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -60,8 +63,14 @@ import (
 //     secretRef changes, or the Organization is deleted (owner references
 //     cannot cross namespaces, so garbage collection cannot do it);
 //   - list and watch back a metadata-only Secret watch, so a deleted or edited
-//     robot Secret is re-checked promptly; the informer holds object metadata,
-//     never Secret data.
+//     robot Secret is re-checked promptly. The manager's cache restricts that
+//     informer to Secrets labeled quay.holos.run/robot-secret=true (the
+//     selector is sent to the API server, so other Secrets are not listed or
+//     watched by the cache) and strips each cached object to its identity,
+//     labels and the robot-owner annotation, dropping managedFields and
+//     last-applied-configuration (which can carry Secret data). The RBAC
+//     verbs themselves cannot carry a label selector, so the role would allow
+//     an unrestricted list; the controller does not make one.
 //
 // These verbs are cluster-wide because the target namespace is whatever a
 // ReferenceGrant allows; RBAC cannot narrow them to the Secrets the controller
@@ -156,7 +165,15 @@ func main() {
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                 scheme,
+		Scheme: scheme,
+		// Secrets are never read from the cache (reconcilers read them through
+		// the APIReader); the only Secret informer is the Organization
+		// controller's robot-Secret watch, restricted and stripped here.
+		Cache: cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Secret{}: quaycontroller.RobotSecretCacheByObject(),
+			},
+		},
 		Metrics:                metricsOptions,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,

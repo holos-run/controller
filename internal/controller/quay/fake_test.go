@@ -91,6 +91,9 @@ type fakeOrgClient struct {
 	repoPerms map[string]map[string]string
 	// listReposErr, when non-nil, is returned by ListRepositories.
 	listReposErr error
+	// onCreatePushRobot, when set, runs (unlocked) as a spec.robot robot is
+	// created, so a test can observe what was persisted beforehand.
+	onCreatePushRobot func()
 
 	// Recorded calls, in order, e.g. "Get:acme", "Create:acme", "Delete:acme".
 	calls []string
@@ -234,6 +237,11 @@ func (f *fakeOrgClient) CreateOrganizationRobot(ctx context.Context, org, shortn
 	defer f.mu.Unlock()
 	if shortname != ownerRobotShortname {
 		f.record("CreatePushRobot:" + org + "+" + shortname)
+		if f.onCreatePushRobot != nil {
+			f.mu.Unlock()
+			f.onCreatePushRobot()
+			f.mu.Lock()
+		}
 		name := org + "+" + shortname
 		if _, ok := f.robots[name]; ok {
 			return conflictError(name)
@@ -278,6 +286,21 @@ func (f *fakeOrgClient) DeleteOrganizationRobotIfExists(ctx context.Context, org
 	f.record("DeleteRobot:" + org)
 	delete(f.markers, org)
 	return nil
+}
+
+func (f *fakeOrgClient) RegenerateOrganizationRobotToken(ctx context.Context, org, shortname string) (*quay.OrganizationRobot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("RegeneratePushRobot:" + org + "+" + shortname)
+	name := org + "+" + shortname
+	r, ok := f.robots[name]
+	if !ok {
+		return nil, notFoundError(name)
+	}
+	f.nextRobotToken++
+	r.Token = fmt.Sprintf("placeholder-token-%d", f.nextRobotToken)
+	f.robots[name] = r
+	return &r, nil
 }
 
 // seedRobot pre-populates a spec.robot-style robot with description and token.

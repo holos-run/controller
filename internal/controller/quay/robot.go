@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -21,6 +22,7 @@ import (
 
 	quayv1alpha1 "go.holos.run/controller/api/quay/v1alpha1"
 	securityv1alpha1 "go.holos.run/controller/api/security/v1alpha1"
+	ctrlshared "go.holos.run/controller/internal/controller/shared"
 	"go.holos.run/controller/internal/quay"
 	"go.holos.run/controller/internal/referencegrant"
 )
@@ -116,65 +118,170 @@ func isRobotOutcome(err error) bool {
 	return errors.As(err, &nr) || errors.As(err, &re)
 }
 
-// reconcileRobot drives spec.robot: it cleans up a robot or Secret delivered
-// for an earlier spec, checks the ReferenceGrant and the target Secret's
-// ownership, ensures the robot exists, grants its role on every repository and
-// in a default permission, and writes its credential to the Secret. It
-// returns the Quay mutations it made; a *robotNotReady error is a non-Ready
-// outcome and a *robotError is a retryable failure.
+// notGrantedError is the robotNotReady outcome of a missing grant.
+func notGrantedError(org *quayv1alpha1.Organization, ref quayv1alpha1.RobotSecretReference) *robotNotReady {
+	return &robotNotReady{
+		reason:     quayv1alpha1.ReasonRobotSecretNotGranted,
+		dependency: true,
+		message: fmt.Sprintf("writing robot Secret %s/%s is not authorized: it needs a security.holos.run ReferenceGrant in namespace %s with from {group: %s, kind: Organization, namespace: %s} and to {group: \"\", kind: Secret, name: %s}",
+			ref.Namespace, ref.Name, ref.Namespace, quayv1alpha1.GroupVersion.Group, org.Namespace, ref.Name),
+	}
+}
+
+// withdrawRobotSecrets is the Kubernetes-only half of the robot reconcile. It
+// runs at the top of every reconcile, before the Quay credential is resolved
+// or Quay is called, so a withdrawn credential never waits on Quay: it
+// deletes the Secret this Organization owns at status.robot.secretRef when
+// spec.robot is gone or names another Secret, and the Secret at
+// spec.robot.secretRef when no ReferenceGrant allows it. A withdrawn Secret
+// that carried a token marks status.robot.tokenRevocationPending, which the
+// Quay half honors by regenerating the token. It reports whether status
+// changed, for the caller to persist.
+func (r *OrganizationReconciler) withdrawRobotSecrets(ctx context.Context, org *quayv1alpha1.Organization) (bool, error) {
+	changed := false
+	desired := org.Spec.Robot
+	markRevoke := func(st *quayv1alpha1.RobotStatus) {
+		if !st.TokenRevocationPending || st.Delivered {
+			st.Delivered = false
+			st.TokenRevocationPending = true
+			changed = true
+		}
+	}
+
+	if prev := org.Status.Robot; prev != nil && (desired == nil || prev.SecretRef != desired.SecretRef) {
+		deleted, err := r.deleteRobotSecret(ctx, org, prev.SecretRef)
+		if err != nil {
+			return changed, err
+		}
+		if deleted || prev.Delivered {
+			markRevoke(prev)
+		}
+	}
+	if desired == nil {
+		return changed, nil
+	}
+
+	ref := desired.SecretRef
+	allowed, err := r.robotSecretGranted(ctx, org, ref)
+	if err != nil {
+		return changed, err
+	}
+	if allowed {
+		return changed, nil
+	}
+	deleted, err := r.deleteRobotSecret(ctx, org, ref)
+	if err != nil {
+		return changed, err
+	}
+	prev := org.Status.Robot
+	if deleted || (prev != nil && prev.SecretRef == ref && prev.Delivered) {
+		if prev == nil {
+			// The record was lost; the Secret was ours, so its robot is the
+			// one spec.robot names.
+			prev = &quayv1alpha1.RobotStatus{Name: robotUsername(org.Spec.Name, desired.Name), SecretRef: ref}
+			org.Status.Robot = prev
+		}
+		markRevoke(prev)
+	}
+	nr := notGrantedError(org, ref)
+	if setCondition(&org.Status.Conditions, quayv1alpha1.ConditionRobotReady, string(metav1.ConditionFalse), nr.reason, nr.message, org.Generation) {
+		changed = true
+	}
+	return changed, nil
+}
+
+// reconcileRobot is the Quay half of the robot reconcile, run once the org
+// and its teams are in hand. It deletes a robot an earlier spec named,
+// regenerates the token of a robot whose Secret was withdrawn, records
+// status.robot (persisting it before any Quay robot or Secret is created),
+// checks the ReferenceGrant and the target Secret's ownership, ensures the
+// robot, grants its role on every repository and in a default permission, and
+// writes its credential to the Secret. It returns the Quay mutations it made;
+// a *robotNotReady error is a non-Ready outcome and a *robotError is a
+// retryable failure.
 func (r *OrganizationReconciler) reconcileRobot(ctx context.Context, qc OrgClient, org *quayv1alpha1.Organization) (quayMutation, error) {
 	mutation := quayMutation{}
 	desired := org.Spec.Robot
+	recorded := org.Status.Robot.DeepCopy()
 
-	// Clean up what an earlier spec delivered and this one no longer names.
-	if prev := org.Status.Robot; prev != nil {
-		var wantName string
-		var wantRef quayv1alpha1.RobotSecretReference
-		if desired != nil {
-			wantName = robotUsername(org.Spec.Name, desired.Name)
-			wantRef = desired.SecretRef
+	var username string
+	var ref quayv1alpha1.RobotSecretReference
+	if desired != nil {
+		username = robotUsername(org.Spec.Name, desired.Name)
+		ref = desired.SecretRef
+	}
+
+	// A Secret an earlier spec named was withdrawn by withdrawRobotSecrets;
+	// deleting it again here is idempotent and covers a Secret that reappeared.
+	prev := org.Status.Robot
+	if prev != nil && (desired == nil || prev.SecretRef != ref) {
+		deleted, err := r.deleteRobotSecret(ctx, org, prev.SecretRef)
+		if err != nil {
+			return mutation, &robotError{err: err}
 		}
-		if desired == nil || prev.SecretRef != wantRef {
-			if err := r.deleteRobotSecret(ctx, org, prev.SecretRef); err != nil {
-				return mutation, &robotError{err: err}
-			}
+		if deleted {
+			prev.TokenRevocationPending = true
 		}
-		if desired == nil || prev.Name != wantName {
-			m, err := r.deleteRobot(ctx, qc, org, prev.Name)
-			mutation = mutation.or(m)
-			if err != nil {
-				return mutation, &robotError{err: err}
-			}
+	}
+	if prev != nil && (desired == nil || prev.Name != username) {
+		// Deleting the robot revokes its token too.
+		m, err := r.deleteRobot(ctx, qc, org, prev.Name)
+		mutation = mutation.or(m)
+		if err != nil {
+			return mutation, &robotError{err: err}
 		}
-		org.Status.Robot = nil
+		prev = nil
+	} else if prev != nil && prev.TokenRevocationPending {
+		m, err := r.revokeRobotToken(ctx, qc, org, prev.Name)
+		mutation = mutation.or(m)
+		if err != nil {
+			return mutation, &robotError{err: err}
+		}
+		prev.TokenRevocationPending = false
+		prev.Delivered = false
 	}
 	if desired == nil {
+		org.Status.Robot = nil
 		meta.RemoveStatusCondition(&org.Status.Conditions, quayv1alpha1.ConditionRobotReady)
 		return mutation, nil
 	}
 
-	username := robotUsername(org.Spec.Name, desired.Name)
-	ref := desired.SecretRef
-	// Record the robot before any Quay work, so a later failure still leaves
-	// the record a removal of spec.robot (or the finalizer) cleans up from.
-	org.Status.Robot = &quayv1alpha1.RobotStatus{Name: username, SecretRef: ref}
+	next := &quayv1alpha1.RobotStatus{Name: username, SecretRef: ref}
+	if prev != nil && prev.SecretRef == ref {
+		next.Delivered = prev.Delivered
+	}
+	org.Status.Robot = next
+	// Persist the record before creating anything it names, so a later
+	// change to spec.robot finds the robot and Secret to clean up even when
+	// this reconcile's final status write is lost.
+	if !equality.Semantic.DeepEqual(recorded, org.Status.Robot) {
+		if err := r.persistStatus(ctx, org); err != nil {
+			return mutation, &robotError{err: fmt.Errorf("recording status.robot: %w", err)}
+		}
+	}
 
-	// The grant authorizes the write. Without it, nothing is delivered and a
-	// Secret delivered earlier is withdrawn.
+	// The grant authorizes the write. Without it nothing is delivered; a
+	// Secret delivered earlier is withdrawn and its token regenerated.
 	allowed, err := r.robotSecretGranted(ctx, org, ref)
 	if err != nil {
 		return mutation, &robotError{err: err}
 	}
 	if !allowed {
-		if err := r.deleteRobotSecret(ctx, org, ref); err != nil {
+		deleted, err := r.deleteRobotSecret(ctx, org, ref)
+		if err != nil {
 			return mutation, &robotError{err: err}
 		}
-		return mutation, &robotNotReady{
-			reason:     quayv1alpha1.ReasonRobotSecretNotGranted,
-			dependency: true,
-			message: fmt.Sprintf("writing robot Secret %s/%s is not authorized: it needs a security.holos.run ReferenceGrant in namespace %s with from {group: %s, kind: Organization, namespace: %s} and to {group: \"\", kind: Secret, name: %s}",
-				ref.Namespace, ref.Name, ref.Namespace, quayv1alpha1.GroupVersion.Group, org.Namespace, ref.Name),
+		if deleted || next.Delivered {
+			m, err := r.revokeRobotToken(ctx, qc, org, username)
+			mutation = mutation.or(m)
+			if err != nil {
+				next.Delivered = false
+				next.TokenRevocationPending = true
+				return mutation, &robotError{err: err}
+			}
+			next.Delivered = false
 		}
+		return mutation, notGrantedError(org, ref)
 	}
 
 	// Refuse a Secret this Organization did not write before making a
@@ -215,7 +322,56 @@ func (r *OrganizationReconciler) reconcileRobot(ctx context.Context, qc OrgClien
 		}
 		return mutation, &robotError{err: err}
 	}
+	next.Delivered = true
 	return mutation, nil
+}
+
+// revokeRobotToken regenerates the token of the robot username when it
+// carries this Organization's marker, so a copy of a withdrawn Secret stops
+// working. An absent robot has no token to revoke.
+func (r *OrganizationReconciler) revokeRobotToken(ctx context.Context, qc OrgClient, org *quayv1alpha1.Organization, username string) (quayMutation, error) {
+	shortname := robotShortname(username)
+	robot, err := qc.GetOrganizationRobot(ctx, org.Spec.Name, shortname)
+	recordQuayAPI(opGetOrganizationRobot, ignoreNotFound(err))
+	if quay.IsNotFound(err) {
+		return quayMutation{}, nil
+	}
+	if err != nil {
+		return quayMutation{}, fmt.Errorf("reading Quay robot %q: %w", username, err)
+	}
+	if robot.Description != robotMarker(org) {
+		return quayMutation{}, nil
+	}
+	_, err = qc.RegenerateOrganizationRobotToken(ctx, org.Spec.Name, shortname)
+	recordQuayAPI(opRegenerateRobotToken, ignoreNotFound(err))
+	if err != nil && !quay.IsNotFound(err) {
+		return quayMutation{}, fmt.Errorf("regenerating the token of Quay robot %q after its Secret was withdrawn: %w", username, err)
+	}
+	log.FromContext(ctx).Info("regenerated robot token after its Secret was withdrawn", "robot", username)
+	return quayMutation{Mutated: true}, nil
+}
+
+// persistStatus writes status without stamping observedGeneration, for a
+// record that must be durable before the reconcile finishes.
+func (r *OrganizationReconciler) persistStatus(ctx context.Context, org *quayv1alpha1.Organization) error {
+	base := org.DeepCopy()
+	org.Status.ManagedTeams = normalizeManagedTeams(org.Status.ManagedTeams)
+	return ctrlshared.PatchStatus(ctx, r.Client, base, org, "Organization")
+}
+
+// markRobotUnknown sets a True RobotReady to Unknown on a reconcile that
+// failed before the robot was checked, so it does not report a stale True.
+// It reports whether the condition changed.
+func markRobotUnknown(org *quayv1alpha1.Organization) bool {
+	if org.Spec.Robot == nil {
+		return false
+	}
+	c := meta.FindStatusCondition(org.Status.Conditions, quayv1alpha1.ConditionRobotReady)
+	if c == nil || c.Status != metav1.ConditionTrue {
+		return false
+	}
+	return setCondition(&org.Status.Conditions, quayv1alpha1.ConditionRobotReady, string(metav1.ConditionUnknown), quayv1alpha1.ReasonOrganizationNotReady,
+		"the robot was not checked because the organization did not reconcile", org.Generation)
 }
 
 // robotSecretGranted reports whether a ReferenceGrant in the Secret's
@@ -264,21 +420,25 @@ func robotSecretOwned(secret *corev1.Secret, org *quayv1alpha1.Organization) boo
 // deleteRobotSecret deletes the Secret at ref when, and only when, it carries
 // this Organization's ownership annotation. The delete is conditioned on the
 // UID and resourceVersion read, so a Secret replaced in between is left
-// alone.
-func (r *OrganizationReconciler) deleteRobotSecret(ctx context.Context, org *quayv1alpha1.Organization, ref quayv1alpha1.RobotSecretReference) error {
+// alone. It reports whether it deleted a Secret.
+func (r *OrganizationReconciler) deleteRobotSecret(ctx context.Context, org *quayv1alpha1.Organization, ref quayv1alpha1.RobotSecretReference) (bool, error) {
 	secret, err := r.getRobotSecret(ctx, ref)
 	if err != nil || secret == nil {
-		return err
+		return false, err
 	}
 	if !robotSecretOwned(secret, org) {
-		return nil
+		return false, nil
 	}
 	uid, rv := secret.UID, secret.ResourceVersion
 	err = r.Delete(ctx, secret, client.Preconditions{UID: &uid, ResourceVersion: &rv})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("deleting robot Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+	if apierrors.IsNotFound(err) {
+		return false, nil
 	}
-	return nil
+	if err != nil {
+		return false, fmt.Errorf("deleting robot Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+	}
+	log.FromContext(ctx).Info("deleted robot Secret", "secret", ref.Namespace+"/"+ref.Name)
+	return true, nil
 }
 
 // ensureRobot returns the robot with its token, creating it with this
@@ -557,7 +717,7 @@ func (r *OrganizationReconciler) writeRobotSecret(ctx context.Context, org *quay
 // Quay is unreachable.
 func (r *OrganizationReconciler) cleanupRobotSecretsOnDelete(ctx context.Context, org *quayv1alpha1.Organization) error {
 	for _, ref := range robotSecretRefs(org) {
-		if err := r.deleteRobotSecret(ctx, org, ref); err != nil {
+		if _, err := r.deleteRobotSecret(ctx, org, ref); err != nil {
 			return err
 		}
 	}
@@ -632,8 +792,16 @@ func (r *OrganizationReconciler) organizationsForRobotTarget(ctx context.Context
 			requests = append(requests, ctrlreconcile.Request{NamespacedName: key})
 		}
 	}
-	if parts := strings.Split(owner, "/"); len(parts) == 3 && parts[0] != "" && parts[1] != "" {
-		add(types.NamespacedName{Namespace: parts[0], Name: parts[1]})
+	// An ownership annotation counts only when its UID is the named
+	// Organization's: anyone who can write a Secret can write the annotation,
+	// and must not be able to drive reconciles of an Organization that did not
+	// write that Secret.
+	if parts := strings.Split(owner, "/"); len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != "" {
+		key := types.NamespacedName{Namespace: parts[0], Name: parts[1]}
+		named := &quayv1alpha1.Organization{}
+		if err := r.Get(ctx, key, named); err == nil && string(named.UID) == parts[2] {
+			add(key)
+		}
 	}
 	var orgs quayv1alpha1.OrganizationList
 	if err := r.List(ctx, &orgs); err != nil {

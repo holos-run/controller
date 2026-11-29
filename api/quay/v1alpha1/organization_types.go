@@ -148,8 +148,9 @@ type Robot struct {
 	// this Organization put a credential into the namespace. A to entry without
 	// a name does not authorize the write. This applies even when the Secret is
 	// in the Organization's own namespace. Without the grant the RobotReady
-	// condition is False with reason RobotSecretNotGranted, and a Secret the
-	// controller wrote earlier is deleted.
+	// condition is False with reason RobotSecretNotGranted, a Secret the
+	// controller wrote earlier is deleted, and the robot's token is
+	// regenerated in Quay so a copy of the withdrawn token stops working.
 	//
 	// The Secret has type kubernetes.io/dockerconfigjson and these keys:
 	//
@@ -167,18 +168,40 @@ type Robot struct {
 	// write sets RobotReady False with reason RobotSecretConflict. When the
 	// robot is created again or its token is regenerated in Quay, the Secret is
 	// updated. When this Organization, spec.robot, or the grant goes away, or
-	// secretRef changes, the Secret the controller wrote is deleted.
+	// secretRef changes, the Secret the controller wrote is deleted, before any
+	// call to Quay; when the robot itself stays, its token is then
+	// regenerated (see status.robot.tokenRevocationPending).
 	SecretRef RobotSecretReference `json:"secretRef"`
 }
 
-// RobotStatus records the robot and Secret the controller last delivered, so a
-// later change to spec.robot, or its removal, cleans up the previous ones.
+// RobotStatus records the robot and Secret the controller manages for
+// spec.robot, so a later change to spec.robot, or its removal, cleans up the
+// previous ones.
 type RobotStatus struct {
 	// Name is the robot's full username, "<organization>+<name>".
 	Name string `json:"name"`
 
-	// SecretRef is the Secret the robot's credential was delivered to.
+	// SecretRef is the Secret the robot's credential is, or is to be,
+	// delivered to. It is recorded before the robot is created or the Secret
+	// written, so a later change to spec.robot still finds what to clean up.
 	SecretRef RobotSecretReference `json:"secretRef"`
+
+	// Delivered reports that the robot's current token was written to
+	// secretRef. It is omitted until the first delivery.
+	//
+	// +optional
+	Delivered bool `json:"delivered,omitempty"`
+
+	// TokenRevocationPending reports that a delivered Secret was withdrawn,
+	// because the ReferenceGrant went away or secretRef changed, and the
+	// robot's token has not yet been regenerated in Quay. Deleting the Secret
+	// does not invalidate a copy of the token; regenerating it does. The
+	// controller deletes the Secret without calling Quay, so the Secret goes
+	// even while Quay is unreachable, and regenerates the token on its next
+	// reconcile that reaches Quay. It is omitted when nothing is pending.
+	//
+	// +optional
+	TokenRevocationPending bool `json:"tokenRevocationPending,omitempty"`
 }
 
 // OrganizationSpec describes the Quay organization the platform controller
