@@ -50,8 +50,13 @@ type ToRef struct {
 	Namespace string
 	// Name is the name of the target object. A grant whose To entry sets a name
 	// authorizes only this name; a grant whose To entry omits the name
-	// authorizes every object of the group/kind.
+	// authorizes every object of the group/kind, unless RequireName is set.
 	Name string
+	// RequireName, when true, accepts only a To entry that names this target:
+	// an entry without a name, which would authorize every object of the
+	// group/kind, does not match. Use it for targets as sensitive as a
+	// password Secret. False keeps the Gateway-API semantics.
+	RequireName bool
 }
 
 // Allowed reports whether referrer from may reference target to, per the
@@ -110,10 +115,13 @@ func fromMatches(entries []securityv1alpha1.ReferenceGrantFrom, from FromRef) bo
 // toMatches reports whether any To entry permits the target: group and kind
 // must match exactly, and — when the entry constrains a name — the name must
 // match too. A To entry with no name (nil) permits every object of the
-// group/kind.
+// group/kind, unless the target sets RequireName.
 func toMatches(entries []securityv1alpha1.ReferenceGrantTo, to ToRef) bool {
 	for _, e := range entries {
 		if e.Group != to.Group || e.Kind != to.Kind {
+			continue
+		}
+		if e.Name == nil && to.RequireName {
 			continue
 		}
 		if e.Name != nil && *e.Name != to.Name {

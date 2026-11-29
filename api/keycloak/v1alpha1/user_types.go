@@ -37,6 +37,53 @@ type IdentityProviderLink struct {
 	UserName string `json:"userName,omitempty"`
 }
 
+// DefaultPasswordSecretKey is the Secret key a User's passwordSecretRef reads
+// when its key is omitted. It matches the password key of a
+// kubernetes.io/basic-auth Secret, so such a Secret fits as it is.
+const DefaultPasswordSecretKey = "password"
+
+// PasswordSecretReference names the Secret key holding the password the
+// controller sets on a local Keycloak user.
+//
+// A Secret in the User's own namespace needs no grant. A Secret in another
+// namespace is read only when a security.holos.run ReferenceGrant in the
+// Secret's namespace allows it: the grant's from entry must name group
+// keycloak.holos.run, kind User and the User's namespace, and its to entry
+// group "" (core) and kind Secret, with name set to this Secret's name. Without
+// such a grant the User is Ready=False with reason PasswordSecretNotGranted and
+// the Secret is never read.
+type PasswordSecretReference struct {
+	// Name of the Secret holding the password. Required.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+
+	// Namespace of the Secret. When omitted the Secret is read from the User's
+	// own namespace. When set to a different namespace, a security.holos.run
+	// ReferenceGrant in that namespace must allow this User's namespace to
+	// reach the Secret by name.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Namespace string `json:"namespace,omitempty"`
+
+	// Key within the Secret whose value is the password. Defaults to password,
+	// the key a kubernetes.io/basic-auth Secret uses. The value is used byte for
+	// byte, so a trailing newline is part of the password. A Secret without this
+	// key, or with an empty value under it, leaves the User Ready=False with
+	// reason PasswordSecretKeyNotFound; a value that is not valid UTF-8 leaves it
+	// Ready=False with reason PasswordSecretInvalid.
+	//
+	// +optional
+	// +kubebuilder:default=password
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	Key string `json:"key,omitempty"`
+}
+
 // UserSpec defines the desired state of a User: a user
 // pre-provisioned by email (only when necessary) and the IdP link that lets first
 // federated login auto-link the existing record. Group membership is
@@ -81,13 +128,43 @@ type UserSpec struct {
 	// +optional
 	IdentityProviderLink *IdentityProviderLink `json:"identityProviderLink,omitempty"`
 
+	// PasswordSecretRef optionally names a Secret key holding a password the
+	// controller sets on this Keycloak user, so a local user can log in with a
+	// password without a realm import. The password is set when it was never
+	// set by this resource, when the value in the Secret changes, when
+	// passwordTemporary changes, or when the Keycloak user is created anew. A
+	// password the user changes in Keycloak is left alone until the Secret
+	// changes, so users can still change their own. The controller does not
+	// watch Secrets: a rotated Secret is picked up on the User's next resync,
+	// within an hour, or sooner when the User itself changes. While the Secret,
+	// its key or a needed ReferenceGrant is missing, the user is not created or
+	// updated in Keycloak; the User stays Ready=False until they appear. A
+	// password Keycloak refuses, for example under the realm's password policy,
+	// sets Ready=False with reason PasswordRejected and is tried again at the
+	// next resync. Removing the field leaves the password in Keycloak as it
+	// is. When omitted
+	// the controller manages no password; with an upstream identity provider,
+	// identityProviderLink stays the way to log in.
+	//
+	// +optional
+	PasswordSecretRef *PasswordSecretReference `json:"passwordSecretRef,omitempty"`
+
+	// PasswordTemporary marks the password set from passwordSecretRef as
+	// temporary, so Keycloak makes the user choose a new one at the next
+	// login. Default false. It has no effect without passwordSecretRef.
+	//
+	// +optional
+	PasswordTemporary bool `json:"passwordTemporary,omitempty"`
+
 	// Adopt opts in to taking ownership of a pre-existing Keycloak user of the
 	// same email (the claim model, as quay.holos.run's Organization uses it). Default
 	// false: a user this CR did not create and does not already own is a Conflict
 	// (Ready=False, reason Conflict) and is never silently seized — Keycloak realm
 	// users are a single global namespace while this CR is Kubernetes-namespaced.
 	// Set adopt: true to deliberately claim such a user. When this resource is
-	// deleted, an adopted user is released unless deletionPolicy is Delete.
+	// deleted, an adopted user is released unless deletionPolicy is Delete. An
+	// adopted user's password is set from passwordSecretRef when one is given,
+	// replacing the password it had.
 	//
 	// +optional
 	Adopt bool `json:"adopt,omitempty"`
@@ -158,6 +235,21 @@ type UserStatus struct {
 	//
 	// +optional
 	ManagedIdentityProvider string `json:"managedIdentityProvider,omitempty"`
+
+	// AppliedPasswordHash records the password this resource last set on the
+	// Keycloak user from spec.passwordSecretRef, together with
+	// spec.passwordTemporary, so the controller can tell when the Secret has
+	// changed. It is a salted, deliberately slow argon2id digest, never the
+	// password itself; a fresh random salt is used on every set, so equal
+	// passwords show different digests. A digest does not make a weak password
+	// safe to expose: anyone who can read it can still test guesses, slowly.
+	// The controller sets the password again only when the current Secret value
+	// does not match this digest; a value it cannot parse counts as not
+	// matching. Empty when no password has been set by this resource. The
+	// controller manages this value; do not hand-edit it.
+	//
+	// +optional
+	AppliedPasswordHash string `json:"appliedPasswordHash,omitempty"`
 
 	// LastValidatedTime is the last time the controller successfully read
 	// Keycloak and confirmed or restored the declared user state. It is not

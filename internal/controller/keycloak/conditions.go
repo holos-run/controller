@@ -90,6 +90,21 @@ const (
 	// keycloak.holos.run reference is not authorized by a security.holos.run
 	// ReferenceGrant.
 	ReasonReferenceNotGranted = keycloakv1alpha1.ReasonReferenceNotGranted
+	// ReasonPasswordSecretNotGranted marks a User False because its
+	// cross-namespace passwordSecretRef is not allowed by a ReferenceGrant.
+	ReasonPasswordSecretNotGranted = keycloakv1alpha1.ReasonPasswordSecretNotGranted
+	// ReasonPasswordSecretNotFound marks a User False because the Secret its
+	// passwordSecretRef names does not exist.
+	ReasonPasswordSecretNotFound = keycloakv1alpha1.ReasonPasswordSecretNotFound
+	// ReasonPasswordSecretKeyNotFound marks a User False because the Secret its
+	// passwordSecretRef names has no non-empty value under the referenced key.
+	ReasonPasswordSecretKeyNotFound = keycloakv1alpha1.ReasonPasswordSecretKeyNotFound
+	// ReasonPasswordSecretInvalid marks a User False because the value under its
+	// passwordSecretRef key is not valid UTF-8.
+	ReasonPasswordSecretInvalid = keycloakv1alpha1.ReasonPasswordSecretInvalid
+	// ReasonPasswordRejected marks a User False because Keycloak refused the
+	// password from its passwordSecretRef.
+	ReasonPasswordRejected = keycloakv1alpha1.ReasonPasswordRejected
 	// ReasonInstanceMismatch marks a condition False because a membership CR's
 	// instanceRef does not match its target group's instanceRef after defaulting.
 	ReasonInstanceMismatch = keycloakv1alpha1.ReasonInstanceMismatch

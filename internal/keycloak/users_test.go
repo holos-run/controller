@@ -236,3 +236,46 @@ func TestDeleteFederatedIdentityIfExistsAbsentIsNil(t *testing.T) {
 		t.Fatalf("absent link must be a no-op success, got %v", err)
 	}
 }
+
+func TestSetUserPassword(t *testing.T) {
+	for _, temporary := range []bool{false, true} {
+		h := &recordingHandler{
+			t: t, wantMethod: http.MethodPut, wantPath: usersBase + "/u1/reset-password",
+			status: http.StatusNoContent,
+		}
+		c, _ := newTestClient(t, h)
+
+		if err := c.SetUserPassword(context.Background(), "u1", "placeholder-password", temporary); err != nil {
+			t.Fatalf("SetUserPassword(temporary=%v): %v", temporary, err)
+		}
+		if h.gotContent != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", h.gotContent)
+		}
+		if h.gotBody["type"] != "password" {
+			t.Errorf("type = %v, want password", h.gotBody["type"])
+		}
+		if h.gotBody["value"] != "placeholder-password" {
+			t.Errorf("value = %v, want the password", h.gotBody["value"])
+		}
+		if h.gotBody["temporary"] != temporary {
+			t.Errorf("temporary = %v, want %v", h.gotBody["temporary"], temporary)
+		}
+	}
+}
+
+func TestSetUserPasswordErrorOmitsPassword(t *testing.T) {
+	h := &recordingHandler{
+		t: t, wantMethod: http.MethodPut, wantPath: usersBase + "/u1/reset-password",
+		status:   http.StatusBadRequest,
+		respBody: `{"error":"invalidPasswordMinLengthMessage"}`,
+	}
+	c, _ := newTestClient(t, h)
+
+	err := c.SetUserPassword(context.Background(), "u1", "placeholder-password", false)
+	if err == nil {
+		t.Fatalf("SetUserPassword: want an error for a 400")
+	}
+	if strings.Contains(err.Error(), "placeholder-password") {
+		t.Errorf("error %q carries the password", err)
+	}
+}

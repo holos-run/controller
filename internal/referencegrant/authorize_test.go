@@ -197,3 +197,32 @@ func TestAllowedPropagatesListError(t *testing.T) {
 		t.Fatal("Allowed: expected an error from the failing List, got nil")
 	}
 }
+
+func TestAllowedRequireName(t *testing.T) {
+	from := securityv1alpha1.ReferenceGrantFrom{Group: "keycloak.holos.run", Kind: "Instance", Namespace: "team-a"}
+	strict := defaultTo
+	strict.RequireName = true
+
+	tests := []struct {
+		name string
+		to   securityv1alpha1.ReferenceGrantTo
+		want bool
+	}{
+		{"unnamed to entry does not match", securityv1alpha1.ReferenceGrantTo{Group: "", Kind: "Secret"}, false},
+		{"to entry naming another object does not match", securityv1alpha1.ReferenceGrantTo{Group: "", Kind: "Secret", Name: ptr("other")}, false},
+		{"to entry naming the target matches", securityv1alpha1.ReferenceGrantTo{Group: "", Kind: "Secret", Name: ptr("kc-creds")}, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).
+				WithObjects(grant("g", "team-b", from, tc.to)).Build()
+			got, err := Allowed(context.Background(), c, defaultFrom, strict)
+			if err != nil {
+				t.Fatalf("Allowed: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("Allowed = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

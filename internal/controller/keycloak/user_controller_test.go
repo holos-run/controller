@@ -3,16 +3,21 @@ package keycloak
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	keycloakv1alpha1 "go.holos.run/controller/api/keycloak/v1alpha1"
 	securityv1alpha1 "go.holos.run/controller/api/security/v1alpha1"
+	"go.holos.run/controller/internal/keycloak"
 )
 
 type legacyManagedGroupsReader struct {
@@ -796,4 +801,716 @@ func TestUserDelete(t *testing.T) {
 			t.Errorf("explicit delete must release on UUID mismatch, not delete either user; calls = %v", fake.calls)
 		}
 	})
+}
+
+// --- passwordSecretRef ---
+
+// placeholderPassword values are obvious test placeholders, never real secrets.
+const (
+	placeholderPassword        = "placeholder-password-1"
+	placeholderPasswordRotated = "placeholder-password-2"
+)
+
+// newPasswordSecret returns a kubernetes.io/basic-auth Secret carrying the
+// password under the given key (the basic-auth "password" key when key is
+// empty).
+func newPasswordSecret(namespace, name, key, password string) *corev1.Secret {
+	if key == "" {
+		key = corev1.BasicAuthPasswordKey
+	}
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+		Type:       corev1.SecretTypeBasicAuth,
+		Data: map[string][]byte{
+			corev1.BasicAuthUsernameKey: []byte("placeholder-user"),
+			key:                         []byte(password),
+		},
+	}
+}
+
+// createPasswordUser creates a User referencing the password Secret ref.
+func createPasswordUser(t *testing.T, ctx context.Context, ns, name string, ref *keycloakv1alpha1.PasswordSecretReference, temporary bool) client.ObjectKey {
+	t.Helper()
+	user := &keycloakv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+		Spec: keycloakv1alpha1.UserSpec{
+			Email:             name + "@example.com",
+			InstanceRef:       keycloakv1alpha1.InstanceReference{Name: "kc"},
+			PasswordSecretRef: ref,
+			PasswordTemporary: temporary,
+		},
+	}
+	if err := shared.k8sClient.Create(ctx, user); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	return client.ObjectKeyFromObject(user)
+}
+
+// assertNoPasswordInStatus fails when any condition message or the applied
+// digest carries a password value.
+func assertNoPasswordInStatus(t *testing.T, user *keycloakv1alpha1.User, passwords ...string) {
+	t.Helper()
+	for _, pw := range passwords {
+		if strings.Contains(user.Status.AppliedPasswordHash, pw) {
+			t.Errorf("status.appliedPasswordHash carries the password")
+		}
+		for _, c := range user.Status.Conditions {
+			if strings.Contains(c.Message, pw) {
+				t.Errorf("condition %s message carries the password: %q", c.Type, c.Message)
+			}
+		}
+	}
+}
+
+// assertNoPasswordInEvents drains the recorder and fails when an event carries
+// a password value.
+func assertNoPasswordInEvents(t *testing.T, recorder interface{ drain() []string }, passwords ...string) {
+	t.Helper()
+	for _, e := range recorder.drain() {
+		for _, pw := range passwords {
+			if strings.Contains(e, pw) {
+				t.Errorf("event carries the password: %q", e)
+			}
+		}
+	}
+}
+
+func TestUserPasswordFromSameNamespaceSecret(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-pw-same"
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+	createIgnoreExists(t, ctx, newPasswordSecret(ns, "alice-password", "", placeholderPassword))
+
+	key := createPasswordUser(t, ctx, ns, "alice", &keycloakv1alpha1.PasswordSecretReference{Name: "alice-password"}, false)
+	if got := getUser(t, ctx, key); got.Spec.PasswordSecretRef.Key != keycloakv1alpha1.DefaultPasswordSecretKey {
+		t.Errorf("passwordSecretRef.key defaulted to %q, want %q", got.Spec.PasswordSecretRef.Key, keycloakv1alpha1.DefaultPasswordSecretKey)
+	}
+
+	fake := newFakeClient()
+	r, recorder := newUserReconciler(fake, ns)
+	reconcileUserToSteady(t, ctx, r, key)
+
+	got := getUser(t, ctx, key)
+	status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady)
+	if status != metav1.ConditionTrue || reason != ReasonCreated {
+		t.Fatalf("Ready = (%v, %v), want (True, %s)", status, reason, ReasonCreated)
+	}
+	pw, ok := fake.password(got.Status.UserID)
+	if !ok || pw.value != placeholderPassword || pw.temporary {
+		t.Errorf("password = (%+v, %v), want the Secret value, not temporary", pw, ok)
+	}
+	if !strings.HasPrefix(got.Status.AppliedPasswordHash, "argon2id:v2:") {
+		t.Errorf("appliedPasswordHash = %q, want an argon2id:v2 digest", got.Status.AppliedPasswordHash)
+	}
+	assertNoPasswordInStatus(t, got, placeholderPassword)
+	firstHash := got.Status.AppliedPasswordHash
+
+	t.Run("unchanged Secret is not applied again", func(t *testing.T) {
+		if _, err := reconcileUser(ctx, r, key); err != nil {
+			t.Fatalf("steady reconcile: %v", err)
+		}
+		if n := fake.setPasswordCalls(); n != 1 {
+			t.Errorf("SetUserPassword calls = %d, want 1", n)
+		}
+	})
+
+	t.Run("password changed in Keycloak is left alone", func(t *testing.T) {
+		if err := fake.SetUserPassword(ctx, got.Status.UserID, "user-chosen-placeholder", false); err != nil {
+			t.Fatal(err)
+		}
+		before := fake.setPasswordCalls()
+		if _, err := reconcileUser(ctx, r, key); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if n := fake.setPasswordCalls(); n != before {
+			t.Errorf("SetUserPassword calls = %d, want %d: a user-chosen password must survive while the Secret is unchanged", n, before)
+		}
+		if pw, _ := fake.password(got.Status.UserID); pw.value != "user-chosen-placeholder" {
+			t.Errorf("password = %q, want the user-chosen one kept", pw.value)
+		}
+	})
+
+	t.Run("Secret change re-applies the password", func(t *testing.T) {
+		secret := &corev1.Secret{}
+		if err := shared.k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "alice-password"}, secret); err != nil {
+			t.Fatal(err)
+		}
+		secret.Data[corev1.BasicAuthPasswordKey] = []byte(placeholderPasswordRotated)
+		if err := shared.k8sClient.Update(ctx, secret); err != nil {
+			t.Fatal(err)
+		}
+		before := fake.setPasswordCalls()
+		if _, err := reconcileUser(ctx, r, key); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if n := fake.setPasswordCalls(); n != before+1 {
+			t.Errorf("SetUserPassword calls = %d, want %d", n, before+1)
+		}
+		if pw, _ := fake.password(got.Status.UserID); pw.value != placeholderPasswordRotated {
+			t.Errorf("password = %q, want the rotated Secret value", pw.value)
+		}
+		after := getUser(t, ctx, key)
+		if after.Status.AppliedPasswordHash == firstHash || after.Status.AppliedPasswordHash == "" {
+			t.Errorf("appliedPasswordHash = %q, want a new digest", after.Status.AppliedPasswordHash)
+		}
+		if after.Status.LastMutationReason != keycloakv1alpha1.MutationReasonSpecChange || after.Status.LastDriftTime != nil {
+			t.Errorf("mutation = (%q, drift %v), want SpecChange without drift", after.Status.LastMutationReason, after.Status.LastDriftTime)
+		}
+		assertNoPasswordInStatus(t, after, placeholderPassword, placeholderPasswordRotated)
+	})
+
+	t.Run("removing passwordSecretRef clears the digest and leaves Keycloak alone", func(t *testing.T) {
+		u := getUser(t, ctx, key)
+		u.Spec.PasswordSecretRef = nil
+		if err := shared.k8sClient.Update(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		before := fake.setPasswordCalls()
+		if _, err := reconcileUser(ctx, r, key); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if n := fake.setPasswordCalls(); n != before {
+			t.Errorf("SetUserPassword calls = %d, want %d", n, before)
+		}
+		if after := getUser(t, ctx, key); after.Status.AppliedPasswordHash != "" {
+			t.Errorf("appliedPasswordHash = %q, want cleared", after.Status.AppliedPasswordHash)
+		}
+	})
+
+	assertNoPasswordInEvents(t, fakeRecorderDrainer{recorder}, placeholderPassword, placeholderPasswordRotated)
+}
+
+func TestUserPasswordTemporaryAndCustomKey(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-pw-temp"
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+	createIgnoreExists(t, ctx, newPasswordSecret(ns, "temp-password", "initial", placeholderPassword))
+
+	key := createPasswordUser(t, ctx, ns, "temp", &keycloakv1alpha1.PasswordSecretReference{Name: "temp-password", Key: "initial"}, true)
+	fake := newFakeClient()
+	r, _ := newUserReconciler(fake, ns)
+	reconcileUserToSteady(t, ctx, r, key)
+
+	got := getUser(t, ctx, key)
+	pw, ok := fake.password(got.Status.UserID)
+	if !ok || pw.value != placeholderPassword || !pw.temporary {
+		t.Errorf("password = (%+v, %v), want the Secret value marked temporary", pw, ok)
+	}
+
+	// Flipping the temporary flag alone sets the password again.
+	got.Spec.PasswordTemporary = false
+	if err := shared.k8sClient.Update(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if n := fake.setPasswordCalls(); n != 2 {
+		t.Errorf("SetUserPassword calls = %d, want 2 after the temporary flag changed", n)
+	}
+	if pw, _ := fake.password(got.Status.UserID); pw.temporary {
+		t.Errorf("password still temporary after passwordTemporary was set false")
+	}
+}
+
+func TestUserPasswordCrossNamespaceReferenceGrant(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const userNS = "kc-user-pw-claim"
+	const secretNS = "kc-user-pw-keycloak"
+	makeNamespace(t, ctx, userNS)
+	makeNamespace(t, ctx, secretNS)
+	createIgnoreExists(t, ctx, newCredentialSecret(userNS, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, userNS, "kc")
+	createIgnoreExists(t, ctx, newPasswordSecret(secretNS, "bob-password", "", placeholderPassword))
+
+	key := createPasswordUser(t, ctx, userNS, "bob", &keycloakv1alpha1.PasswordSecretReference{Name: "bob-password", Namespace: secretNS}, false)
+	fake := newFakeClient()
+	r, recorder := newUserReconciler(fake, userNS)
+
+	grant := func(name, secretName string) *securityv1alpha1.ReferenceGrant {
+		return &securityv1alpha1.ReferenceGrant{
+			ObjectMeta: metav1.ObjectMeta{Namespace: secretNS, Name: name},
+			Spec: securityv1alpha1.ReferenceGrantSpec{
+				From: []securityv1alpha1.ReferenceGrantFrom{{
+					Group:     keycloakv1alpha1.GroupVersion.Group,
+					Kind:      "User",
+					Namespace: userNS,
+				}},
+				To: []securityv1alpha1.ReferenceGrantTo{{
+					Group: "",
+					Kind:  "Secret",
+					Name:  &secretName,
+				}},
+			},
+		}
+	}
+
+	assertDenied := func(t *testing.T) {
+		t.Helper()
+		if _, err := reconcileUser(ctx, r, key); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		got := getUser(t, ctx, key)
+		cond := meta.FindStatusCondition(got.Status.Conditions, ConditionReady)
+		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonPasswordSecretNotGranted {
+			t.Fatalf("Ready = %+v, want False/%s", cond, ReasonPasswordSecretNotGranted)
+		}
+		for _, want := range []string{"security.holos.run ReferenceGrant", "namespace " + secretNS, "kind: Secret", "name: bob-password", "kind: User", "namespace: " + userNS} {
+			if !strings.Contains(cond.Message, want) {
+				t.Errorf("message %q does not name %q", cond.Message, want)
+			}
+		}
+		if fake.createUserCount != 0 || fake.setPasswordCalls() != 0 {
+			t.Errorf("a denied passwordSecretRef must not reach Keycloak; calls = %v", fake.calls)
+		}
+	}
+
+	t.Run("denied without a grant", func(t *testing.T) {
+		_, _ = reconcileUser(ctx, r, key) // finalizer
+		assertDenied(t)
+		assertEvent(t, recorder, ReasonPasswordSecretNotGranted)
+	})
+
+	t.Run("denied by a grant that names no Secret", func(t *testing.T) {
+		unnamed := grant("allow-every-secret", "")
+		unnamed.Spec.To[0].Name = nil
+		createIgnoreExists(t, ctx, unnamed)
+		assertDenied(t)
+	})
+
+	t.Run("denied by a grant naming another Secret", func(t *testing.T) {
+		createIgnoreExists(t, ctx, grant("allow-other", "other-password"))
+		assertDenied(t)
+	})
+
+	t.Run("allowed by a grant naming the Secret", func(t *testing.T) {
+		createIgnoreExists(t, ctx, grant("allow-bob-password", "bob-password"))
+		if _, err := reconcileUser(ctx, r, key); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		got := getUser(t, ctx, key)
+		status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady)
+		if status != metav1.ConditionTrue || reason != ReasonCreated {
+			t.Fatalf("Ready = (%v, %v), want (True, %s)", status, reason, ReasonCreated)
+		}
+		if pw, ok := fake.password(got.Status.UserID); !ok || pw.value != placeholderPassword {
+			t.Errorf("password = (%+v, %v), want the cross-namespace Secret value", pw, ok)
+		}
+	})
+}
+
+func TestUserPasswordMissingSecretAndKey(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-pw-missing"
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+
+	key := createPasswordUser(t, ctx, ns, "carol", &keycloakv1alpha1.PasswordSecretReference{Name: "carol-password"}, false)
+	fake := newFakeClient()
+	r, _ := newUserReconciler(fake, ns)
+
+	expectNotReady := func(t *testing.T, wantReason string) {
+		t.Helper()
+		result, err := reconcileUser(ctx, r, key)
+		if err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if result.RequeueAfter != requeueDependency {
+			t.Errorf("RequeueAfter = %v, want %v", result.RequeueAfter, requeueDependency)
+		}
+		got := getUser(t, ctx, key)
+		status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady)
+		if status != metav1.ConditionFalse || reason != wantReason {
+			t.Errorf("Ready = (%v, %v), want (False, %s)", status, reason, wantReason)
+		}
+		if fake.createUserCount != 0 {
+			t.Errorf("an unresolved password must not create the Keycloak user")
+		}
+	}
+
+	t.Run("missing Secret", func(t *testing.T) {
+		_, _ = reconcileUser(ctx, r, key) // finalizer
+		expectNotReady(t, ReasonPasswordSecretNotFound)
+	})
+
+	t.Run("missing key", func(t *testing.T) {
+		createIgnoreExists(t, ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "carol-password"},
+			Data:       map[string][]byte{"other": []byte("placeholder")},
+		})
+		expectNotReady(t, ReasonPasswordSecretKeyNotFound)
+	})
+
+	t.Run("key added", func(t *testing.T) {
+		secret := &corev1.Secret{}
+		if err := shared.k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "carol-password"}, secret); err != nil {
+			t.Fatal(err)
+		}
+		secret.Data[keycloakv1alpha1.DefaultPasswordSecretKey] = []byte(placeholderPassword)
+		if err := shared.k8sClient.Update(ctx, secret); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reconcileUser(ctx, r, key); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		got := getUser(t, ctx, key)
+		status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady)
+		if status != metav1.ConditionTrue || reason != ReasonCreated {
+			t.Errorf("Ready = (%v, %v), want (True, %s)", status, reason, ReasonCreated)
+		}
+		if pw, ok := fake.password(got.Status.UserID); !ok || pw.value != placeholderPassword {
+			t.Errorf("password = (%+v, %v), want the Secret value", pw, ok)
+		}
+	})
+}
+
+func TestUserPasswordSetFailureRetries(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-pw-fail"
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+	createIgnoreExists(t, ctx, newPasswordSecret(ns, "dave-password", "", placeholderPassword))
+
+	key := createPasswordUser(t, ctx, ns, "dave", &keycloakv1alpha1.PasswordSecretReference{Name: "dave-password"}, false)
+	fake := newFakeClient()
+	fake.setPasswordErr = &keycloak.APIError{StatusCode: http.StatusServiceUnavailable, Method: http.MethodPut, Path: "/users/x/reset-password", Message: "unavailable"}
+	r, _ := newUserReconciler(fake, ns)
+
+	_, _ = reconcileUser(ctx, r, key) // finalizer
+	if _, err := reconcileUser(ctx, r, key); err == nil {
+		t.Fatalf("reconcile: want the SetUserPassword error")
+	}
+	got := getUser(t, ctx, key)
+	status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady)
+	if status != metav1.ConditionFalse || reason != ReasonKeycloakError {
+		t.Errorf("Ready = (%v, %v), want (False, %s)", status, reason, ReasonKeycloakError)
+	}
+	if got.Status.AppliedPasswordHash != "" {
+		t.Errorf("appliedPasswordHash = %q, want empty after a failed set", got.Status.AppliedPasswordHash)
+	}
+	if !got.Status.Created || got.Status.LastMutatedTime == nil {
+		t.Errorf("the completed create must be recorded before the failure: created=%v lastMutatedTime=%v", got.Status.Created, got.Status.LastMutatedTime)
+	}
+	assertNoPasswordInStatus(t, got, placeholderPassword)
+
+	fake.setPasswordErr = nil
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile after recovery: %v", err)
+	}
+	got = getUser(t, ctx, key)
+	if got.Status.AppliedPasswordHash == "" {
+		t.Errorf("appliedPasswordHash not recorded after the retry succeeded")
+	}
+	if pw, ok := fake.password(got.Status.UserID); !ok || pw.value != placeholderPassword {
+		t.Errorf("password = (%+v, %v), want the Secret value after retry", pw, ok)
+	}
+}
+
+// fakeRecorderDrainer drains a record.FakeRecorder's buffered events.
+type fakeRecorderDrainer struct{ r *record.FakeRecorder }
+
+func (d fakeRecorderDrainer) drain() []string {
+	var out []string
+	for {
+		select {
+		case e := <-d.r.Events:
+			out = append(out, e)
+		default:
+			return out
+		}
+	}
+}
+
+func TestPasswordDigest(t *testing.T) {
+	pw := &desiredPassword{value: placeholderPassword}
+	d1, err := newPasswordDigest(pw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := newPasswordDigest(pw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(d1, "argon2id:v2:m=19456,t=2,p=1:") {
+		t.Errorf("digest = %q, want the argon2id:v2 encoding with OWASP parameters", d1)
+	}
+	if d1 == d2 {
+		t.Errorf("two digests of one password are equal; want a fresh salt each time")
+	}
+	if strings.Contains(d1, placeholderPassword) {
+		t.Errorf("digest carries the password")
+	}
+	if !passwordDigestMatches(d1, pw) || !passwordDigestMatches(d2, pw) {
+		t.Errorf("digest does not match the password it was made from")
+	}
+	if passwordDigestMatches(d1, &desiredPassword{value: placeholderPasswordRotated}) {
+		t.Errorf("digest matches a different password")
+	}
+	if passwordDigestMatches(d1, &desiredPassword{value: placeholderPassword, temporary: true}) {
+		t.Errorf("digest matches a different temporary flag")
+	}
+	parts := strings.Split(d1, ":")
+	for name, stored := range map[string]string{
+		"empty":           "",
+		"v1 hmac":         "hmac-sha256:v1:0123456789abcdef",
+		"garbage":         "argon2id:v2:nonsense",
+		"huge memory":     strings.Join([]string{parts[0], parts[1], "m=4194304,t=2,p=1", parts[3], parts[4]}, ":"),
+		"zero passes":     strings.Join([]string{parts[0], parts[1], "m=19456,t=0,p=1", parts[3], parts[4]}, ":"),
+		"unknown param":   strings.Join([]string{parts[0], parts[1], "m=19456,t=2,x=1", parts[3], parts[4]}, ":"),
+		"short salt":      strings.Join([]string{parts[0], parts[1], parts[2], "AAAA", parts[4]}, ":"),
+		"other version":   strings.Join([]string{parts[0], "v3", parts[2], parts[3], parts[4]}, ":"),
+		"truncated parts": strings.Join(parts[:4], ":"),
+	} {
+		if passwordDigestMatches(stored, pw) {
+			t.Errorf("%s stored value matched; want it to count as differing", name)
+		}
+	}
+}
+
+func TestUserPasswordSurvivesCredentialRotation(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-pw-rotate-cred"
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+	createIgnoreExists(t, ctx, newPasswordSecret(ns, "erin-password", "", placeholderPassword))
+
+	key := createPasswordUser(t, ctx, ns, "erin", &keycloakv1alpha1.PasswordSecretReference{Name: "erin-password"}, false)
+	fake := newFakeClient()
+	r, _ := newUserReconciler(fake, ns)
+	reconcileUserToSteady(t, ctx, r, key)
+	if n := fake.setPasswordCalls(); n != 1 {
+		t.Fatalf("SetUserPassword calls = %d, want 1", n)
+	}
+
+	cred := &corev1.Secret{}
+	if err := shared.k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: keycloakv1alpha1.DefaultCredentialsSecretName}, cred); err != nil {
+		t.Fatal(err)
+	}
+	cred.Data[credentialKeyClientSecret] = []byte("rotated-placeholder")
+	if err := shared.k8sClient.Update(ctx, cred); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile after credential rotation: %v", err)
+	}
+	if n := fake.setPasswordCalls(); n != 1 {
+		t.Errorf("SetUserPassword calls = %d after rotating the admin credential, want 1: a user-chosen password must survive", n)
+	}
+}
+
+func TestUserPasswordDistinctDigests(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-pw-distinct"
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+	createIgnoreExists(t, ctx, newPasswordSecret(ns, "shared-password", "", placeholderPassword))
+
+	ref := &keycloakv1alpha1.PasswordSecretReference{Name: "shared-password"}
+	keyA := createPasswordUser(t, ctx, ns, "frank", ref.DeepCopy(), false)
+	keyB := createPasswordUser(t, ctx, ns, "grace", ref.DeepCopy(), false)
+	fake := newFakeClient()
+	r, _ := newUserReconciler(fake, ns)
+	reconcileUserToSteady(t, ctx, r, keyA)
+	reconcileUserToSteady(t, ctx, r, keyB)
+
+	a, b := getUser(t, ctx, keyA), getUser(t, ctx, keyB)
+	if a.Status.AppliedPasswordHash == "" || b.Status.AppliedPasswordHash == "" {
+		t.Fatalf("digests not recorded: %q, %q", a.Status.AppliedPasswordHash, b.Status.AppliedPasswordHash)
+	}
+	if a.Status.AppliedPasswordHash == b.Status.AppliedPasswordHash {
+		t.Errorf("two Users with the same password show the same digest")
+	}
+}
+
+func TestUserPasswordRejected(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-pw-rejected"
+	const policyHint = "invalidPasswordMinLengthMessage-hint"
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+	createIgnoreExists(t, ctx, newPasswordSecret(ns, "heidi-password", "", placeholderPassword))
+
+	key := createPasswordUser(t, ctx, ns, "heidi", &keycloakv1alpha1.PasswordSecretReference{Name: "heidi-password"}, false)
+	fake := newFakeClient()
+	fake.setPasswordErr = &keycloak.APIError{StatusCode: http.StatusBadRequest, Method: http.MethodPut, Path: "/users/x/reset-password", Message: policyHint}
+	r, recorder := newUserReconciler(fake, ns)
+
+	_, _ = reconcileUser(ctx, r, key) // finalizer
+	result, err := reconcileUser(ctx, r, key)
+	if err != nil {
+		t.Fatalf("reconcile returned %v; a rejected password must not back off", err)
+	}
+	if result.RequeueAfter != keycloakExternalResourceResync {
+		t.Errorf("RequeueAfter = %v, want the resync %v", result.RequeueAfter, keycloakExternalResourceResync)
+	}
+	got := getUser(t, ctx, key)
+	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonPasswordRejected {
+		t.Fatalf("Ready = %+v, want False/%s", cond, ReasonPasswordRejected)
+	}
+	if !strings.Contains(cond.Message, ns+"/heidi-password") {
+		t.Errorf("message %q does not name the Secret", cond.Message)
+	}
+	if strings.Contains(cond.Message, policyHint) {
+		t.Errorf("message %q echoes Keycloak's policy response", cond.Message)
+	}
+	if !got.Status.Created || got.Status.LastMutatedTime == nil {
+		t.Errorf("the completed create must be recorded: created=%v lastMutatedTime=%v", got.Status.Created, got.Status.LastMutatedTime)
+	}
+	if got.Status.AppliedPasswordHash != "" {
+		t.Errorf("appliedPasswordHash = %q, want empty after a rejection", got.Status.AppliedPasswordHash)
+	}
+	assertNoPasswordInStatus(t, got, placeholderPassword)
+	for _, e := range (fakeRecorderDrainer{recorder}).drain() {
+		if strings.Contains(e, policyHint) || strings.Contains(e, placeholderPassword) {
+			t.Errorf("event %q leaks the policy response or password", e)
+		}
+	}
+
+	// A Secret with an acceptable password is set at the next resync.
+	fake.setPasswordErr = nil
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile after fixing the password: %v", err)
+	}
+	got = getUser(t, ctx, key)
+	if status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady); status != metav1.ConditionTrue {
+		t.Errorf("Ready = (%v, %v), want True once Keycloak accepts the password", status, reason)
+	}
+}
+
+func TestUserPasswordInvalidUTF8(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-pw-utf8"
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+	createIgnoreExists(t, ctx, newPasswordSecret(ns, "ivan-password", "", "\xff\xfe"))
+
+	key := createPasswordUser(t, ctx, ns, "ivan", &keycloakv1alpha1.PasswordSecretReference{Name: "ivan-password"}, false)
+	fake := newFakeClient()
+	r, _ := newUserReconciler(fake, ns)
+	_, _ = reconcileUser(ctx, r, key) // finalizer
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	got := getUser(t, ctx, key)
+	if status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady); status != metav1.ConditionFalse || reason != ReasonPasswordSecretInvalid {
+		t.Errorf("Ready = (%v, %v), want (False, %s)", status, reason, ReasonPasswordSecretInvalid)
+	}
+	if fake.createUserCount != 0 || fake.setPasswordCalls() != 0 {
+		t.Errorf("an invalid password must not reach Keycloak; calls = %v", fake.calls)
+	}
+}
+
+func TestUserPasswordAdoptSetsPassword(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-pw-adopt"
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+	createIgnoreExists(t, ctx, newPasswordSecret(ns, "judy-password", "", placeholderPassword))
+
+	fake := newFakeClient()
+	existingID := fake.seedUser("judy@example.com")
+	user := &keycloakv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "judy"},
+		Spec: keycloakv1alpha1.UserSpec{
+			Email:             "judy@example.com",
+			InstanceRef:       keycloakv1alpha1.InstanceReference{Name: "kc"},
+			Adopt:             true,
+			PasswordSecretRef: &keycloakv1alpha1.PasswordSecretReference{Name: "judy-password"},
+		},
+	}
+	if err := shared.k8sClient.Create(ctx, user); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	r, _ := newUserReconciler(fake, ns)
+	key := client.ObjectKeyFromObject(user)
+	reconcileUserToSteady(t, ctx, r, key)
+
+	got := getUser(t, ctx, key)
+	if status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady); status != metav1.ConditionTrue || reason != ReasonAdopted {
+		t.Fatalf("Ready = (%v, %v), want (True, %s)", status, reason, ReasonAdopted)
+	}
+	if pw, ok := fake.password(existingID); !ok || pw.value != placeholderPassword {
+		t.Errorf("adopted user's password = (%+v, %v), want the Secret value", pw, ok)
+	}
+	if fake.createUserCount != 0 {
+		t.Errorf("adoption created a user")
+	}
+}
+
+func TestUserPasswordRecreatedUserGetsPassword(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-pw-recreate"
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+	createIgnoreExists(t, ctx, newPasswordSecret(ns, "mallory-password", "", placeholderPassword))
+
+	key := createPasswordUser(t, ctx, ns, "mallory", &keycloakv1alpha1.PasswordSecretReference{Name: "mallory-password"}, false)
+	fake := newFakeClient()
+	r, _ := newUserReconciler(fake, ns)
+	reconcileUserToSteady(t, ctx, r, key)
+	first := getUser(t, ctx, key)
+
+	// Delete the Keycloak user out of band.
+	if err := fake.DeleteUserIfExists(ctx, first.Status.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile after out-of-band delete: %v", err)
+	}
+	got := getUser(t, ctx, key)
+	if got.Status.UserID == "" || got.Status.UserID == first.Status.UserID {
+		t.Fatalf("status.UserID = %q, want a new Keycloak user (was %q)", got.Status.UserID, first.Status.UserID)
+	}
+	if pw, ok := fake.password(got.Status.UserID); !ok || pw.value != placeholderPassword {
+		t.Errorf("re-created user's password = (%+v, %v), want the Secret value", pw, ok)
+	}
+	if n := fake.setPasswordCalls(); n != 2 {
+		t.Errorf("SetUserPassword calls = %d, want 2", n)
+	}
 }

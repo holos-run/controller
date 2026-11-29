@@ -2,6 +2,7 @@ package keycloak
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -64,6 +65,10 @@ type UserClient interface {
 	// CR created before deleting it (never deleting a link recreated out of band to a
 	// different subject).
 	ListFederatedIdentities(ctx context.Context, userID string) ([]keycloak.FederatedIdentity, error)
+
+	// SetUserPassword sets the user's password, marked temporary when the user
+	// must choose a new one at the next login.
+	SetUserPassword(ctx context.Context, userID, password string, temporary bool) error
 }
 
 // UserClientFactory builds a UserClient from a resolved Keycloak credential, the
@@ -105,8 +110,9 @@ type UserReconciler struct {
 
 // Reconcile drives a User toward its desired state: fetch CR → ensure
 // finalizer → on delete run Keycloak cleanup then remove finalizer → else
-// resolve instance (+ReferenceGrant) → resolve credential → find/create the user
-// (claim model) → ensure the IdP link → mark Ready.
+// resolve instance (+ReferenceGrant) → resolve the password Secret
+// (+ReferenceGrant) → resolve credential → find/create the user (claim model) →
+// ensure the IdP link → set the password when its Secret changed → mark Ready.
 func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	logger := log.FromContext(ctx)
 	defer func() { recordReconcile(kindUser, retErr) }()
@@ -138,6 +144,14 @@ func (r *UserReconciler) reconcileNormal(ctx context.Context, logger logr.Logger
 		return result, err
 	}
 
+	// Resolve the password Secret before touching Keycloak, so a missing grant,
+	// Secret or key leaves the user unprovisioned rather than created without
+	// the password it declares.
+	pw, result, err := r.resolvePassword(ctx, user)
+	if err != nil || (pw == nil && user.Spec.PasswordSecretRef != nil) {
+		return result, err
+	}
+
 	cred, err := resolveCredential(ctx, r.APIReader, r.Namespace, instance.Spec.CredentialsSecretRef)
 	if err != nil {
 		return r.handleCredentialError(ctx, user, err)
@@ -157,16 +171,16 @@ func (r *UserReconciler) reconcileNormal(ctx context.Context, logger logr.Logger
 		return r.fail(ctx, user, fmt.Errorf("looking up Keycloak user by email %q: %w", user.Spec.Email, findErr))
 	}
 	if existing == nil {
-		return r.reconcileCreate(ctx, logger, kc, user)
+		return r.reconcileCreate(ctx, logger, kc, user, pw)
 	}
-	return r.reconcileExisting(ctx, logger, kc, user, existing)
+	return r.reconcileExisting(ctx, logger, kc, user, existing, pw)
 }
 
 // reconcileCreate provisions the user when the email lookup reported it absent.
 // CreateUser tolerates a 409 (a concurrent actor created the same email in the
 // race window after the lookup): on that conflict the user is re-resolved and
 // re-evaluated against the claim model rather than silently seized.
-func (r *UserReconciler) reconcileCreate(ctx context.Context, logger logr.Logger, kc UserClient, user *keycloakv1alpha1.User) (ctrl.Result, error) {
+func (r *UserReconciler) reconcileCreate(ctx context.Context, logger logr.Logger, kc UserClient, user *keycloakv1alpha1.User, pw *desiredPassword) (ctrl.Result, error) {
 	userID, err := kc.CreateUser(ctx, r.desiredUser(user))
 	recordKeycloakAPI(opCreateUser, ignoreConflict(err))
 	if keycloak.IsConflict(err) {
@@ -180,7 +194,7 @@ func (r *UserReconciler) reconcileCreate(ctx context.Context, logger logr.Logger
 		if existing == nil {
 			return r.fail(ctx, user, fmt.Errorf("conflict creating Keycloak user %q but no such user is present", user.Spec.Email))
 		}
-		return r.reconcileExisting(ctx, logger, kc, user, existing)
+		return r.reconcileExisting(ctx, logger, kc, user, existing, pw)
 	}
 	if err != nil {
 		return r.fail(ctx, user, fmt.Errorf("creating Keycloak user %q: %w", user.Spec.Email, err))
@@ -188,7 +202,10 @@ func (r *UserReconciler) reconcileCreate(ctx context.Context, logger logr.Logger
 	user.Status.Created = true
 	user.Status.Adopted = false
 	user.Status.UserID = userID
-	return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, userID, true, ReasonCreated,
+	// A new Keycloak user has no password yet, whatever an earlier user of this
+	// email had, so the password is set again.
+	user.Status.AppliedPasswordHash = ""
+	return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, userID, true, pw, ReasonCreated,
 		fmt.Sprintf("created Keycloak user %q", user.Spec.Email))
 }
 
@@ -197,7 +214,7 @@ func (r *UserReconciler) reconcileCreate(ctx context.Context, logger logr.Logger
 // still matches status.UserID — a mismatch means the original was deleted and a
 // foreign user recreated for the same email, a Conflict rather than a silent
 // seizure. Otherwise it adopts (spec.adopt) or records a terminal Conflict.
-func (r *UserReconciler) reconcileExisting(ctx context.Context, logger logr.Logger, kc UserClient, user *keycloakv1alpha1.User, existing *keycloak.User) (ctrl.Result, error) {
+func (r *UserReconciler) reconcileExisting(ctx context.Context, logger logr.Logger, kc UserClient, user *keycloakv1alpha1.User, existing *keycloak.User, pw *desiredPassword) (ctrl.Result, error) {
 	if user.Status.Created || user.Status.Adopted {
 		if user.Status.UserID != "" && user.Status.UserID != existing.ID {
 			return r.userReplaced(ctx, logger, user, existing.ID)
@@ -207,7 +224,7 @@ func (r *UserReconciler) reconcileExisting(ctx context.Context, logger logr.Logg
 		if user.Status.Adopted {
 			reason = ReasonAdopted
 		}
-		return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, existing.ID, false, reason,
+		return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, existing.ID, false, pw, reason,
 			fmt.Sprintf("reconciled Keycloak user %q", user.Spec.Email))
 	}
 
@@ -215,7 +232,8 @@ func (r *UserReconciler) reconcileExisting(ctx context.Context, logger logr.Logg
 		user.Status.Created = false
 		user.Status.Adopted = true
 		user.Status.UserID = existing.ID
-		return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, existing.ID, false, ReasonAdopted,
+		user.Status.AppliedPasswordHash = ""
+		return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, existing.ID, false, pw, ReasonAdopted,
 			fmt.Sprintf("adopted existing Keycloak user %q", user.Spec.Email))
 	}
 
@@ -250,24 +268,49 @@ func (r *UserReconciler) userReplaced(ctx context.Context, logger logr.Logger, u
 	return r.recordConflict(ctx, logger, user, message)
 }
 
-// reconcileSideEffectsThenSucceed ensures the IdP federated-identity link, then
-// marks the resource Ready. It is the single funnel every success path runs so
+// reconcileSideEffectsThenSucceed ensures the IdP federated-identity link and
+// the password from passwordSecretRef, then marks the resource Ready. It is the single funnel every success path runs so
 // side effects are applied only after the user itself exists. extraChanged is set
 // when an ownership/managed-set status field changed so a steady-state reconcile
 // still persists it.
-func (r *UserReconciler) reconcileSideEffectsThenSucceed(ctx context.Context, logger logr.Logger, kc UserClient, user *keycloakv1alpha1.User, userID string, created bool, reason, message string) (ctrl.Result, error) {
+func (r *UserReconciler) reconcileSideEffectsThenSucceed(ctx context.Context, logger logr.Logger, kc UserClient, user *keycloakv1alpha1.User, userID string, created bool, pw *desiredPassword, reason, message string) (ctrl.Result, error) {
 	beforeUserID := user.Status.UserID
 	beforeIDP := user.Status.ManagedIdentityProvider
+	beforePassword := user.Status.AppliedPasswordHash
 
 	idpMutated, err := r.reconcileIdentityProviderLink(ctx, kc, user, userID)
 	if err != nil {
+		if created {
+			r.stampMutation(user)
+		}
+		return r.fail(ctx, user, err)
+	}
+
+	passwordMutated, err := r.reconcilePassword(ctx, kc, user, userID, pw)
+	if err != nil {
+		if created || idpMutated {
+			r.stampMutation(user)
+		}
+		var rejected *errPasswordRejected
+		if errors.As(err, &rejected) {
+			return r.passwordRejected(ctx, user, rejected)
+		}
 		return r.fail(ctx, user, err)
 	}
 
 	extraChanged := beforeUserID != user.Status.UserID ||
-		beforeIDP != user.Status.ManagedIdentityProvider
-	if created || idpMutated {
+		beforeIDP != user.Status.ManagedIdentityProvider ||
+		beforePassword != user.Status.AppliedPasswordHash
+	switch {
+	case created || idpMutated:
 		r.stampMutation(user)
+	case passwordMutated:
+		// A password set from its Secret follows declared state, even when the
+		// Secret changed without a new User generation, so it is a SpecChange
+		// and not drift.
+		now := metav1.Now()
+		user.Status.LastMutatedTime = &now
+		user.Status.LastMutationReason = keycloakv1alpha1.MutationReasonSpecChange
 	}
 	now := metav1.Now()
 	user.Status.LastValidatedTime = &now
@@ -670,6 +713,24 @@ func (r *UserReconciler) fail(ctx context.Context, user *keycloakv1alpha1.User, 
 		}
 	}
 	return ctrl.Result{}, err
+}
+
+// passwordRejected records that Keycloak refused the password from the Secret
+// (reason PasswordRejected). Retrying with backoff cannot help until the Secret
+// or the User changes, so it does not return an error: it re-checks at the
+// steady-state resync, when a changed Secret is picked up. It writes status, so
+// a completed create or link stamped before the rejection is kept, and emits a
+// Warning only on a condition change. The message names the Secret, never
+// Keycloak's response.
+func (r *UserReconciler) passwordRejected(ctx context.Context, user *keycloakv1alpha1.User, rejected *errPasswordRejected) (ctrl.Result, error) {
+	message := rejected.Error() + "; set a password the realm's password policy accepts"
+	if markNotReady(&user.Status.Conditions, ReasonPasswordRejected, message, user.Generation) {
+		r.Recorder.Event(user, corev1.EventTypeWarning, ReasonPasswordRejected, message)
+	}
+	if err := r.updateStatus(ctx, user); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: keycloakExternalResourceResync}, nil
 }
 
 // removeFinalizer drops the user finalizer and persists the change so the API

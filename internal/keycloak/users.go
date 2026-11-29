@@ -97,6 +97,24 @@ func (c *Client) DeleteUserIfExists(ctx context.Context, userID string) error {
 	return err
 }
 
+// passwordCredential is the Keycloak CredentialRepresentation the
+// reset-password endpoint takes for a password credential.
+type passwordCredential struct {
+	Type      string `json:"type"`
+	Value     string `json:"value"`
+	Temporary bool   `json:"temporary"`
+}
+
+// SetUserPassword sets the user's password via
+// PUT /admin/realms/{realm}/users/{id}/reset-password with a password
+// credential. A temporary password makes Keycloak require a new one at the
+// user's next login. The password is sent only in the request body; errors
+// carry the method, path and Keycloak's response, never the password.
+func (c *Client) SetUserPassword(ctx context.Context, userID, password string, temporary bool) error {
+	path := c.adminPath("/users/" + url.PathEscape(userID) + "/reset-password")
+	return c.doJSON(ctx, http.MethodPut, path, passwordCredential{Type: "password", Value: password, Temporary: temporary}, nil)
+}
+
 // AddUserToGroup adds the user to the group via
 // PUT /admin/realms/{realm}/users/{id}/groups/{groupId}. Keycloak's PUT is
 // idempotent — adding a user already in the group is a 204 — so no *IfNotExists
