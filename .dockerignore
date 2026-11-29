@@ -1,4 +1,4 @@
-# Keep the build context small: Dockerfile.controller needs only go.mod,
+# Keep the build context small: the Dockerfile needs only go.mod,
 # go.sum, cmd/holos-controller, api/ and internal/.
 .git
 .github
