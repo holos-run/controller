@@ -22,7 +22,7 @@ var imageMetadata = []struct{ key, value string }{
 	{"url", "https://github.com/holos-run/controller"},
 	{"documentation", "https://github.com/holos-run/controller#readme"},
 	{"licenses", "Apache-2.0"},
-	{"vendor", "Open Infrastructure Services LLC"},
+	{"vendor", "Open Infrastructure Operations LLC"},
 }
 
 // subject is the pushed image: what the attestation names.

@@ -24,7 +24,7 @@ IMAGE_DESCRIPTION   ?= A Kubernetes controller reconciling the quay.holos.run, k
 IMAGE_SOURCE        ?= https://github.com/holos-run/controller
 IMAGE_DOCUMENTATION ?= https://github.com/holos-run/controller\#readme
 IMAGE_LICENSES      ?= Apache-2.0
-IMAGE_VENDOR        ?= Open Infrastructure Services LLC
+IMAGE_VENDOR        ?= Open Infrastructure Operations LLC
 
 LOCALBIN       ?= $(CURDIR)/bin
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
