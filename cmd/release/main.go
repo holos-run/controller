@@ -128,5 +128,5 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 }
 
 func logf(w io.Writer, format string, args ...any) {
-	fmt.Fprintf(w, "release: "+format+"\n", args...)
+	_, _ = fmt.Fprintf(w, "release: "+format+"\n", args...)
 }

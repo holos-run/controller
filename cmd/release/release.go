@@ -148,7 +148,7 @@ func build(ctx context.Context, x *executor, o *options, commit string) (string,
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	metadata := filepath.Join(dir, "metadata.json")
 
 	ref := o.image + ":" + o.version
@@ -203,12 +203,12 @@ func report(res *result, out string, stdout io.Writer) error {
 	if len(res.Subjects) == 0 {
 		return errors.New("nothing was published")
 	}
-	fmt.Fprintf(stdout, "holos-controller %s at %s\n", res.Version, res.Commit)
+	_, _ = fmt.Fprintf(stdout, "holos-controller %s at %s\n", res.Version, res.Commit)
 	for _, s := range res.Subjects {
-		fmt.Fprintf(stdout, "  %s\n", s.Ref)
+		_, _ = fmt.Fprintf(stdout, "  %s\n", s.Ref)
 	}
 	if res.Tag != "" {
-		fmt.Fprintf(stdout, "  tag %s\n", res.Tag)
+		_, _ = fmt.Fprintf(stdout, "  tag %s\n", res.Tag)
 	}
 	if out == "" {
 		return nil

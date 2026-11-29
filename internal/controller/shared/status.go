@@ -74,7 +74,7 @@ func statusField(obj client.Object) (reflect.Value, error) {
 		return reflect.Value{}, fmt.Errorf("object is nil")
 	}
 	value := reflect.ValueOf(obj)
-	if value.Kind() != reflect.Ptr || value.IsNil() {
+	if value.Kind() != reflect.Pointer || value.IsNil() {
 		return reflect.Value{}, fmt.Errorf("object must be a non-nil pointer")
 	}
 	elem := value.Elem()

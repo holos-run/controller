@@ -77,7 +77,7 @@ func TestKeycloakKindsMapToAdminEventResourceTypes(t *testing.T) {
 		if gvk.GroupVersion() != GroupVersion || strings.HasSuffix(gvk.Kind, "List") {
 			continue
 		}
-		for objectType.Kind() == reflect.Ptr {
+		for objectType.Kind() == reflect.Pointer {
 			objectType = objectType.Elem()
 		}
 		if objectType.PkgPath() != keycloakAPITypePackage {
