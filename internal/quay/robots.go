@@ -51,12 +51,14 @@ func organizationRobotPath(org, shortname string) string {
 
 // GetOrganizationRobot fetches the org robot {org}+{shortname} via
 // GET /api/v1/organization/{orgname}/robots/{shortname}. A missing robot is
-// returned as an *APIError reporting IsNotFound. Quay always returns the robot's
-// description, so the caller reads the ownership token from the result.
+// returned as an *APIError reporting IsNotFound, whether Quay answers 404 or,
+// as Quay 3.17 does, 400 "Could not find robot with specified username". Quay
+// always returns the robot's description, and its token to an organization
+// administrator, so the caller reads the ownership token from the result.
 func (c *Client) GetOrganizationRobot(ctx context.Context, org, shortname string) (*OrganizationRobot, error) {
 	out := &OrganizationRobot{}
 	if err := c.doJSON(ctx, http.MethodGet, organizationRobotPath(org, shortname), nil, out); err != nil {
-		return nil, err
+		return nil, mapAbsentRobotToNotFound(err)
 	}
 	return out, nil
 }
@@ -65,8 +67,8 @@ func (c *Client) GetOrganizationRobot(ctx context.Context, org, shortname string
 // description via PUT /api/v1/organization/{orgname}/robots/{shortname}.
 //
 // Quay's create-robot endpoint is NOT idempotent: re-creating an existing robot
-// returns a 400 naming the duplicate, which CreateOrganizationRobot maps to an
-// *APIError reporting IsConflict so a reconciler can treat a re-run as benign.
+// returns a 400 "Existing robot with name: <org>+<shortname>", which
+// CreateOrganizationRobot maps to an *APIError reporting IsConflict so a reconciler can treat a re-run as benign.
 // Because Quay does not update an existing robot's description on PUT, the marker
 // description is effectively write-once; callers verify an existing marker by
 // GetOrganizationRobot rather than re-PUTting.
@@ -78,10 +80,11 @@ func (c *Client) CreateOrganizationRobot(ctx context.Context, org, shortname, de
 
 // DeleteOrganizationRobot deletes the org robot {org}+{shortname} via
 // DELETE /api/v1/organization/{orgname}/robots/{shortname}. A missing robot is
-// returned as an *APIError reporting IsNotFound; use
+// returned as an *APIError reporting IsNotFound, including Quay 3.17's 400
+// "Could not find robot with specified username"; use
 // DeleteOrganizationRobotIfExists to treat that as success.
 func (c *Client) DeleteOrganizationRobot(ctx context.Context, org, shortname string) error {
-	return c.doJSON(ctx, http.MethodDelete, organizationRobotPath(org, shortname), nil, nil)
+	return mapAbsentRobotToNotFound(c.doJSON(ctx, http.MethodDelete, organizationRobotPath(org, shortname), nil, nil))
 }
 
 // DeleteOrganizationRobotIfExists deletes the org robot and returns nil when it
@@ -98,7 +101,7 @@ func (c *Client) DeleteOrganizationRobotIfExists(ctx context.Context, org, short
 func (c *Client) RegenerateOrganizationRobotToken(ctx context.Context, org, shortname string) (*OrganizationRobot, error) {
 	out := &OrganizationRobot{}
 	if err := c.doJSON(ctx, http.MethodPost, organizationRobotPath(org, shortname)+"/regenerate", nil, out); err != nil {
-		return nil, err
+		return nil, mapAbsentRobotToNotFound(err)
 	}
 	return out, nil
 }
