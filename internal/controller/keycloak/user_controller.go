@@ -148,7 +148,7 @@ func (r *UserReconciler) reconcileNormal(ctx context.Context, logger logr.Logger
 
 	kc := r.NewClient(cred, instance.Spec.URL, instance.Spec.Realm, instance.Spec.CABundle)
 
-	// Claim model (ADR-20, mirroring ADR-19): a user this CR did not create and
+	// Claim model: a user this CR did not create and
 	// does not already own is a Conflict unless spec.adopt opts in. The user is
 	// keyed by its immutable email. FindUserByEmail returns nil when absent.
 	existing, findErr := kc.FindUserByEmail(ctx, user.Spec.Email)
@@ -226,7 +226,7 @@ func (r *UserReconciler) reconcileExisting(ctx context.Context, logger logr.Logg
 // desiredUser builds the Keycloak user representation to create. The username
 // defaults to the email when spec.username is empty. EmailVerified is set true so
 // the realm's first-broker-login Trust Email flow can auto-link without a
-// verification step (ADR-20); the realm/IdP half of that flow is owned by the
+// verification step; the realm/IdP half of that flow is owned by the
 // platform realm config, not this CR.
 func (r *UserReconciler) desiredUser(user *keycloakv1alpha1.User) keycloak.User {
 	username := user.Spec.Username
@@ -276,9 +276,9 @@ func (r *UserReconciler) reconcileSideEffectsThenSucceed(ctx context.Context, lo
 
 // reconcileIdentityProviderLink ensures the federated-identity link declared in
 // spec.identityProviderLink exists on the user, so a first federated login
-// auto-links this pre-created record instead of creating a duplicate (ADR-20).
+// auto-links this pre-created record instead of creating a duplicate.
 //
-// Two link modes (ADR-20):
+// Two link modes:
 //   - Subject-keyed link (identityProviderLink.userId set): the Keycloak
 //     federated-identity record requires the upstream subject ({userId}) as its
 //     key, so this CR creates the Admin-API link explicitly and records the
@@ -291,7 +291,7 @@ func (r *UserReconciler) reconcileSideEffectsThenSucceed(ctx context.Context, lo
 //     produce a broken/unusable link); it leaves the link to the realm flow and
 //     records no managed provider.
 //
-// Split of responsibility (ADR-20): even in the subject-keyed mode this reconciler
+// Split of responsibility: even in the subject-keyed mode this reconciler
 // ensures only the per-user federated-identity record. The first-broker-login flow
 // that makes the auto-link actually happen on login is realm configuration owned by
 // the platform realm config (keycloak-config-cli), NOT this CR.

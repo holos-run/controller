@@ -5,17 +5,17 @@
 // the platform provisions on a project's behalf — Instance (a
 // centrally-managed reference to one Keycloak target), Group,
 // GroupMembership, User, and Client — as Kubernetes
-// custom resources reconciled by the holos-controller (ADR-18, ADR-20). It is
-// the second API group the controller owns, alongside quay.holos.run (ADR-19).
+// custom resources reconciled by the holos-controller. It is
+// the second API group the controller owns, alongside quay.holos.run.
 //
 // The resources express their only external coupling to Keycloak as a
 // Instance plus a credential secretRef (see SecretReference): reaching
 // the Keycloak admin API is a runtime concern of the reconciler, never an
 // API-type import. Consequently this package depends only on k8s.io/api*,
 // k8s.io/apimachinery, and sigs.k8s.io/controller-runtime — never on Quay,
-// Kargo, Argo CD, or any Keycloak client-library type (ADR-20 dependency
+// Kargo, Argo CD, or any Keycloak client-library type (the dependency
 // boundary). OIDC group names consumed cross-group (e.g. Quay's syncedTeams)
-// remain data referenced by name, preserving the ADR-19 boundary in reverse.
+// remain data referenced by name, preserving the same boundary in reverse.
 //
 // +kubebuilder:object:generate=true
 // +groupName=keycloak.holos.run

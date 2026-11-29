@@ -38,8 +38,8 @@ const groupFinalizer = "group.keycloak.holos.run/finalizer"
 // group reconciler resolves it once via FindClientByClientID to program custodian
 // delegation as three authorization objects on it — a group policy naming the
 // custodian group, and permissions over the role group and existing realm users — while Keycloak
-// derives the backing per-group resource itself (ADR-20, "Custodian delegation —
-// FGAP v2 group scope").
+// derives the backing per-group resource itself (Keycloak's
+// FGAP v2 group scope).
 const adminPermissionsClientID = "admin-permissions"
 
 // GroupClient is the seam the Group reconciler drives Keycloak through.
@@ -196,7 +196,7 @@ func (r *GroupReconciler) reconcileNormal(ctx context.Context, logger logr.Logge
 
 	kc := r.NewClient(cred, instance.Spec.URL, instance.Spec.Realm, instance.Spec.CABundle)
 
-	// Claim model (ADR-20, mirroring ADR-19): a group this CR did not create and
+	// Claim model: a group this CR did not create and
 	// does not already own is a Conflict unless spec.adopt opts in. Ownership is
 	// recorded by status.Created. GET the group and branch.
 	_, getErr := kc.GetGroupByPath(ctx, group.Spec.Path)
@@ -399,7 +399,7 @@ func (s *stringSet) sorted() []string {
 // via clientRef, or a named clientId directly via clientId), finds the OIDC
 // client, gets the named client role, and assigns it (the join that makes a member
 // of the group hold the client role the client's role mapper emits into the groups
-// claim, ADR-20). The conferral is transparent: a clientRoles[] entry may name any
+// claim). The conferral is transparent: a clientRoles[] entry may name any
 // client by clientId and confer any role name — no client or role is reserved or
 // refused on org-policy grounds. status.managedClientRoles is rewritten
 // to the new desired set so the next reconcile knows what it owns.
@@ -614,7 +614,7 @@ func clientRefDescription(ref keycloakv1alpha1.ClientRoleReference) string {
 }
 
 // resolveClientID resolves a ClientRoleReference to the underlying Keycloak
-// clientId (ADR-20, ClientRoleReference). When ref.ClientID is set it names the
+// clientId (see ClientRoleReference). When ref.ClientID is set it names the
 // Keycloak clientId directly (e.g. conferring a role on a client that has no
 // same-namespace Client CR, such as the platform Quay client). Otherwise
 // ref.ClientRef names a same-namespace Client CR whose spec.clientId is

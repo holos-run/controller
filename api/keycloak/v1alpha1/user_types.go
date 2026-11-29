@@ -6,13 +6,13 @@ import (
 
 // IdentityProviderLink configures the federated-identity link the controller
 // sets on a pre-provisioned user so first federated login auto-links the
-// existing record rather than creating a duplicate (ADR-20). It pairs an
+// existing record rather than creating a duplicate. It pairs an
 // Admin-API pre-create with the realm's first-broker-login flow (Detect Existing
 // Broker User + Automatically Set Existing User + Trust Email), the realm/IdP
 // half of which is owned by the platform realm config (keycloak-config-cli), not
 // this CR.
 //
-// Security tradeoff (ADR-20): email-based auto-link trusts the IdP's asserted
+// Security tradeoff: email-based auto-link trusts the IdP's asserted
 // email, so it is only safe when the IdP verifies email. The CR owns the user
 // record and its IdP link; the realm must be configured to trust the email.
 type IdentityProviderLink struct {
@@ -39,7 +39,7 @@ type IdentityProviderLink struct {
 
 // UserSpec defines the desired state of a User: a user
 // pre-provisioned by email (only when necessary) and the IdP link that lets first
-// federated login auto-link the existing record (ADR-20). Group membership is
+// federated login auto-link the existing record. Group membership is
 // managed separately by GroupMembership.
 type UserSpec struct {
 	// Email is the user's email address (e.g. bob@example.com). It is required
@@ -82,7 +82,7 @@ type UserSpec struct {
 	IdentityProviderLink *IdentityProviderLink `json:"identityProviderLink,omitempty"`
 
 	// Adopt opts in to taking ownership of a pre-existing Keycloak user of the
-	// same email (the claim model, mirroring ADR-19's Organization). Default
+	// same email (the claim model, as quay.holos.run's Organization uses it). Default
 	// false: a user this CR did not create and does not already own is a Conflict
 	// (Ready=False, reason Conflict) and is never silently seized — Keycloak realm
 	// users are a single global namespace while this CR is Kubernetes-namespaced.
@@ -105,7 +105,7 @@ type UserSpec struct {
 
 // UserStatus defines the observed state of a User, following the
 // Gateway-API status convention plus the durable ownership markers the claim
-// model requires (mirroring ADR-19).
+// model requires (as quay.holos.run's Organization does).
 type UserStatus struct {
 	// Conditions represent the latest available observations of the user's state.
 	//
@@ -199,7 +199,7 @@ type UserStatus struct {
 // +kubebuilder:printcolumn:name="Validated",type=date,priority=1,JSONPath=`.status.lastValidatedTime`
 
 // User is the Schema for the users API. It pre-provisions a user
-// by email and configures the IdP link for first-login auto-link (ADR-20).
+// by email and configures the IdP link for first-login auto-link.
 type User struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

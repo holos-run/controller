@@ -7,14 +7,14 @@ import (
 // InstanceSpec defines the desired state of an Instance: how to
 // reach one Keycloak target and realm. It is the single, centrally-managed
 // holder of the connection configuration the rest of the keycloak.holos.run
-// Kinds reference via an InstanceReference (ADR-20). The design supports
+// Kinds reference via an InstanceReference. The design supports
 // multiple instances per cluster (e.g. pre-prod and prod) and a target that is
 // in-cluster, out-of-cluster, or in a remote cluster — each is a distinct
 // Instance.
 //
 // Its only external coupling is the admin credential in CredentialsSecretRef
 // plus the optional CABundle trust anchor — never a Keycloak client-library
-// type import (ADR-20 dependency boundary).
+// type import.
 type InstanceSpec struct {
 	// URL is the Keycloak base/API URL the controller reaches the admin API at
 	// (e.g. https://keycloak-service:8443 for the in-cluster instance, or an
@@ -99,7 +99,7 @@ type InstanceStatus struct {
 
 // Instance is the Schema for the instances API. It is the
 // centrally-managed reference to one Keycloak target and realm the rest of the
-// keycloak.holos.run resources reconcile against (ADR-20).
+// keycloak.holos.run resources reconcile against.
 type Instance struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

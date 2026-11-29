@@ -91,7 +91,7 @@ type GroupMembershipSpec struct {
 
 // GroupMembershipStatus defines the observed state of a
 // GroupMembership. It follows the Gateway-API status convention and the
-// ADR-22 drift-observability timestamp contract for external-resource CRs.
+// drift-observability timestamp contract for external-resource CRs.
 type GroupMembershipStatus struct {
 	// Conditions represent the latest available observations of the membership
 	// binding's state.

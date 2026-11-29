@@ -1,7 +1,6 @@
 // Package referencegrant provides the cross-namespace authorization helper that
 // consuming reconcilers call to decide whether an object reference that crosses
-// a namespace boundary is permitted by a security.holos.run ReferenceGrant
-// (ADR-22).
+// a namespace boundary is permitted by a security.holos.run ReferenceGrant.
 //
 // Like upstream Gateway API, ReferenceGrant is statusless declarative policy
 // with no dedicated reconciler: the grant lives in the *referent* (target)

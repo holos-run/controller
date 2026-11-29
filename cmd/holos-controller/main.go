@@ -1,6 +1,6 @@
-// Command holos-controller is the Holos Controller (ADR-18): the in-cluster
+// Command holos-controller is the Holos Controller: the in-cluster
 // controller-runtime manager that reconciles the quay.holos.run API group's
-// Organization and Repository custom resources (ADR-19) against the in-cluster
+// Organization and Repository custom resources against the in-cluster
 // Quay registry, filling the data-plane gaps the upstream Quay operator leaves
 // open.
 //

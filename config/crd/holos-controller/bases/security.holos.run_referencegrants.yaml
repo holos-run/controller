@@ -26,7 +26,7 @@ spec:
         description: |-
           ReferenceGrant identifies kinds of resources in other namespaces that are
           trusted to reference the specified kinds of resources in the same namespace as
-          the policy (ADR-22). It mirrors gateway.networking.k8s.io ReferenceGrant and,
+          the policy. It mirrors gateway.networking.k8s.io ReferenceGrant and,
           like its upstream counterpart, is statusless declarative policy: it has no
           dedicated reconciler and no status subresource — consuming controllers read it
           via the internal/referencegrant authorization helper.

@@ -12,7 +12,7 @@ import (
 // Credential Secret keys. The Keycloak admin credential Secret carries the
 // OAuth2 client_credentials grant material the internal/keycloak client
 // authenticates the Admin API with: a confidential service-account client's
-// clientId and secret in the instance's realm (ADR-20, "Admin credential"). The
+// clientId and secret in the instance's realm. The
 // optional tokenUrl overrides the derived token endpoint for an out-of-cluster
 // target whose token path differs from the conventional derivation.
 //
@@ -35,7 +35,7 @@ const (
 )
 
 // DefaultControllerNamespace is the namespace the controller resolves credential
-// Secrets from when POD_NAMESPACE is unset (ADR-18). It matches the namespace the
+// Secrets from when POD_NAMESPACE is unset. It matches the namespace the
 // kustomize deployment installs into and mirrors the quay reconciler's default.
 const DefaultControllerNamespace = ctrlshared.DefaultControllerNamespace
 
@@ -65,7 +65,7 @@ func isMissingCredential(err error) bool {
 // deployment) when present, otherwise DefaultControllerNamespace. The credential
 // Secret always lives in the controller's own namespace, never the resource's
 // namespace — the Instance's credentialsSecretRef names only the Secret,
-// not a namespace (ADR-20).
+// not a namespace.
 func controllerNamespace() string {
 	return ctrlshared.ControllerNamespace()
 }

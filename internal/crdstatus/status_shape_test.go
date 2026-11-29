@@ -41,7 +41,7 @@ func TestHolosRunCRDStatusShape(t *testing.T) {
 		}
 		if crd.Spec.Group == "security.holos.run" && crd.Spec.Names.Kind == "ReferenceGrant" {
 			// ReferenceGrant is pure authorization policy. It has no reconciler or
-			// status contract, per ADR-22.
+			// status contract.
 			continue
 		}
 		for _, version := range crd.Spec.Versions {

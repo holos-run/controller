@@ -127,8 +127,8 @@ func (c *Client) DeleteGroupByPathIfExists(ctx context.Context, path string) err
 // EnsureGroupByPath idempotently ensures every node along the full path exists,
 // creating any missing ancestor as a top-level or child group as appropriate,
 // and returns the leaf group's UUID. It is the primary entry point for
-// provisioning the nested tree projects/<p>/roles/* and projects/<p>/custodians/*
-// (ADR-20): repeated calls converge without error, and a node another reconcile
+// provisioning the nested tree projects/<p>/roles/* and projects/<p>/custodians/*:
+// repeated calls converge without error, and a node another reconcile
 // already created is reused rather than recreated.
 //
 // It resolves the deepest existing ancestor via group-by-path lookups, then

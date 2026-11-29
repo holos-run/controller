@@ -7,8 +7,8 @@ package v1alpha1
 // JSON tag `caBundle,omitempty`. Its semantics and serialization are
 // standardized here, once, and each spec's field godoc refers back to this block
 // rather than re-describing the format — so the field is generally re-used
-// across Kinds. It is the controller-wide cross-Kind convention (ADR-18 Rev 3 /
-// ADR-19 Rev 5), shared verbatim in spirit with api/quay/v1alpha1.
+// across Kinds. It is the controller-wide cross-Kind convention, shared
+// verbatim in spirit with api/quay/v1alpha1.
 //
 // CABundle is a PEM-encoded set of x509 CA certificates the controller trusts
 // in addition to its system store when establishing TLS to the Keycloak admin
@@ -38,8 +38,8 @@ const DefaultCredentialsSecretName = "holos-controller-keycloak-creds"
 // resolves it in its own holos-controller namespace. Suggested/default name:
 // holos-controller-keycloak-creds.
 //
-// This is the resource's only authentication dependency (ADR-20 dependency
-// boundary): the custom resources reach Keycloak solely through the credential
+// This is the resource's only authentication dependency: the custom resources
+// reach Keycloak solely through the credential
 // this Secret holds (the recommended auth is a confidential service-account
 // client with realm-management roles, or a realm user with realm-management),
 // never by importing a Keycloak client type into the API group. Its material is
@@ -67,14 +67,14 @@ type SecretReference struct {
 // InstanceReference references the Instance a keycloak.holos.run
 // resource targets. Every Kind in this group references an Instance: it
 // is the single, centrally-managed holder of how to reach one Keycloak target
-// and realm (ADR-20). The reconciler resolves the referenced instance and uses
+// and realm. The reconciler resolves the referenced instance and uses
 // its url, realm, credential, and caBundle to perform the resource's Keycloak
 // admin-API operations.
 //
 // Cross-namespace reference gating: when Namespace is set and differs from the
 // referring resource's namespace, the reference is authorized by a
-// security.holos.run ReferenceGrant in the Instance's namespace (ADR-22,
-// the Gateway-API ReferenceGrant convention). An unset Namespace means the
+// security.holos.run ReferenceGrant in the Instance's namespace (the
+// Gateway-API ReferenceGrant convention). An unset Namespace means the
 // Instance is resolved in the referring resource's own namespace and no
 // grant is required. The grant itself is defined by the security.holos.run API
 // group and read at reconcile time by the authorization helper in
@@ -115,7 +115,7 @@ const (
 // Kinds and are catchable as constants rather than literal strings.
 const (
 	// ReasonCreated indicates the controller created the Keycloak object this CR
-	// owns (the claim-model "created" outcome, mirroring ADR-19).
+	// owns (the claim-model "created" outcome).
 	ReasonCreated = "Created"
 	// ReasonAdopted indicates the controller adopted a pre-existing Keycloak
 	// object of the same identity (the claim-model "adopted" outcome).
@@ -146,7 +146,7 @@ const (
 
 // MutationReason classifies the cause of the last remote mutation an
 // external-resource reconciler performed. These string values are canonical
-// across holos.run API groups (ADR-22), but each group declares local constants
+// across holos.run API groups, but each group declares local constants
 // to avoid API-package imports.
 type MutationReason string
 

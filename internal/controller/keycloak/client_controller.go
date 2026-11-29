@@ -34,14 +34,14 @@ const clientFinalizer = "client.keycloak.holos.run/finalizer"
 // clientRoleMapperName is the name of the oidc-usermodel-client-role-mapper this
 // reconciler ensures on each project client — the per-client analog of the
 // platform's quay-client-roles mapper, retargeted to the project client so its
-// own client-role names land in the shared groups claim (ADR-20).
+// own client-role names land in the shared groups claim.
 const clientRoleMapperName = "client-roles"
 
 // groupsClaimName is the shared OIDC claim the role mapper emits client-role
 // names into — the same "groups" claim the platform realm config keys RBAC on
 // (GROUPS_CLAIM in holos/components/keycloak/realm-config/buildplan.cue), so a
 // project client's owner/editor/viewer role names surface as
-// my-project-{owner,editor,viewer} in the groups claim on login (ADR-20).
+// my-project-{owner,editor,viewer} in the groups claim on login.
 const groupsClaimName = "groups"
 
 // ClientClient is the seam the Client reconciler drives Keycloak through.
@@ -166,7 +166,7 @@ func (r *ClientReconciler) reconcileNormal(ctx context.Context, logger logr.Logg
 
 	kc := r.NewClient(cred, instance.Spec.URL, instance.Spec.Realm, instance.Spec.CABundle)
 
-	// Claim model (ADR-20, mirroring ADR-19): because a Keycloak client lives in
+	// Claim model: because a Keycloak client lives in
 	// the realm's single global client namespace while this CR is namespaced, a
 	// client this CR did not create and does not already own must NOT be silently
 	// converged (which would seize and reconfigure another app's OIDC client).
@@ -384,7 +384,7 @@ func sameStringSet(a, b []string) bool {
 
 // ensureClientRoles ensures every client role declared in spec.clientRoles exists
 // on the client (idempotent create-if-absent). The role name IS the groups-claim
-// value the role mapper emits (ADR-20), so the role set is the claim vocabulary
+// value the role mapper emits, so the role set is the claim vocabulary
 // the project client exposes.
 func (r *ClientReconciler) ensureClientRoles(ctx context.Context, kc ClientClient, kclient *keycloakv1alpha1.Client, clientUUID string) error {
 	for _, ref := range kclient.Spec.ClientRoles {
@@ -400,7 +400,7 @@ func (r *ClientReconciler) ensureClientRoles(ctx context.Context, kc ClientClien
 // ensureRoleMapper ensures the oidc-usermodel-client-role-mapper exists on the
 // client, configured to emit this client's own client-role names into the shared
 // groups claim — the mechanism that surfaces a role group's conferred client role
-// (the my-project-{owner,editor,viewer} claim value) on login (ADR-20). It is the
+// (the my-project-{owner,editor,viewer} claim value) on login. It is the
 // per-client analog of the platform's quay-client-roles mapper.
 func (r *ClientReconciler) ensureRoleMapper(ctx context.Context, kc ClientClient, kclient *keycloakv1alpha1.Client, clientUUID string) error {
 	err := kc.EnsureClientRoleMapper(ctx, clientUUID, clientRoleMapperName, kclient.Spec.ClientID, groupsClaimName)

@@ -42,10 +42,9 @@ type ClientSecretReference struct {
 // ClientSpec defines the desired state of a Client: one project
 // OIDC client named by its URL, its redirect/web-origin configuration, the
 // client roles it defines, the group→groups-claim mapping (via client roles),
-// and — for a confidential client — where to deliver the generated secret
-// (ADR-20).
+// and — for a confidential client — where to deliver the generated secret.
 //
-// The group→groups-claim mechanism (ADR-20): because Keycloak's Group
+// The group→groups-claim mechanism: because Keycloak's Group
 // Membership mapper cannot synthesize an arbitrary claim value from a path, a
 // role group carries a client-role assignment (see ClientRoles) and the existing
 // oidc-usermodel-client-role-mapper emits the role name into the shared groups
@@ -106,7 +105,7 @@ type ClientSpec struct {
 	// primitive owner/editor/viewer triad scoped to this one client. A role group
 	// (Group) assigns one of these, and the per-client
 	// oidc-usermodel-client-role-mapper emits the role name into the shared groups
-	// claim (the group→claim mechanism, ADR-20). Each entry's ClientRef is this
+	// claim (the group→claim mechanism). Each entry's ClientRef is this
 	// Client's own metadata.name (the object name, not the URL-shaped
 	// clientId — see ClientRoleReference). The role is always defined on THIS
 	// client, so an entry's clientId — meaningful only for Group, where it
@@ -138,7 +137,7 @@ type ClientSpec struct {
 	CABundle []byte `json:"caBundle,omitempty"`
 
 	// Adopt opts in to taking ownership of a pre-existing Keycloak client of the
-	// same clientId (the claim model, mirroring ADR-19's Organization). Default
+	// same clientId (the claim model, as quay.holos.run's Organization uses it). Default
 	// false: because a Keycloak client lives in the realm's single global client
 	// namespace while this CR is Kubernetes-namespaced, a client this CR did not
 	// create and does not already own is a Conflict (Ready=False, reason Conflict)
@@ -243,7 +242,7 @@ type ClientStatus struct {
 
 // Client is the Schema for the clients API. It manages one
 // project OIDC client named by its URL and the group→groups-claim mapping via
-// client roles (ADR-20).
+// client roles.
 type Client struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

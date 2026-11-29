@@ -15,7 +15,7 @@ type User struct {
 	// Username is the user's login name.
 	Username string `json:"username,omitempty"`
 	// Email is the user's email address — the key first-broker-login auto-links
-	// a federated identity to (ADR-20).
+	// a federated identity to.
 	Email string `json:"email,omitempty"`
 	// Enabled reports whether the account may authenticate. No omitempty: a
 	// desired false (a disabled account) must be sent rather than silently
@@ -30,7 +30,7 @@ type User struct {
 // FederatedIdentity is the link between a local user and an external identity
 // provider account, created via
 // POST /admin/realms/{realm}/users/{id}/federated-identity/{provider} so a
-// first broker login auto-links to this pre-provisioned user (ADR-20).
+// first broker login auto-links to this pre-provisioned user.
 type FederatedIdentity struct {
 	// IdentityProvider is the IdP alias the link is for (the path's {provider}).
 	IdentityProvider string `json:"identityProvider"`
@@ -141,7 +141,7 @@ func (c *Client) RemoveUserFromGroupIfMember(ctx context.Context, userID, groupI
 // CreateFederatedIdentity links the local user to an external identity-provider
 // account via POST /admin/realms/{realm}/users/{id}/federated-identity/{provider},
 // which is what lets a first broker login auto-link to this pre-provisioned user
-// rather than creating a duplicate (ADR-20). The link.IdentityProvider must
+// rather than creating a duplicate. The link.IdentityProvider must
 // match provider. An already-present link is surfaced as an *APIError reporting
 // IsConflict; use CreateFederatedIdentityIfNotExists to treat a *matching*
 // existing link as success.

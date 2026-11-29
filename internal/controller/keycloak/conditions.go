@@ -1,5 +1,5 @@
 // Package keycloak holds the controller-runtime reconcilers for the
-// keycloak.holos.run API group (ADR-20): the Instance reconciler and the
+// keycloak.holos.run API group: the Instance reconciler and the
 // Group reconciler, with the User and Client
 // reconcilers landing in a later phase. The reconcilers drive the
 // target Keycloak realm through the internal/keycloak Admin REST client,
@@ -81,7 +81,7 @@ const (
 	// ReasonConflict marks a condition False because a pre-existing,
 	// externally-created Keycloak object of the same identity exists and the
 	// resource did not opt in to adoption (spec.adopt). The object is never
-	// silently seized (ADR-20 claim model).
+	// silently seized (the claim model).
 	ReasonConflict = keycloakv1alpha1.ReasonConflict
 	// ReasonCredentialsNotFound marks a condition False because the credential
 	// Secret (or a required key within it) could not be resolved.

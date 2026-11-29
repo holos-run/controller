@@ -88,7 +88,7 @@ func (f ClientFields) apply(raw RawClient) {
 // ProtocolMapperClientRole is the Keycloak protocol-mapper type that folds a
 // client's client-role names into a token claim. The platform uses it (as
 // quay-client-roles) to emit the my-project-<role> client roles into the shared
-// groups claim (ADR-20); the project Client reconciler ensures one of
+// groups claim; the project Client reconciler ensures one of
 // these scoped to its own clientId.
 const ProtocolMapperClientRole = "oidc-usermodel-client-role-mapper"
 
@@ -155,7 +155,7 @@ type ProtocolMapper struct {
 
 // ClientRole is the subset of a client-role representation the reconcilers read
 // back, create, and assign to a group. The my-project-<role> values are client
-// roles on the consumer client (ADR-20).
+// roles on the consumer client.
 type ClientRole struct {
 	// ID is the role's UUID (read-only; needed to assign the role to a group).
 	ID string `json:"id,omitempty"`
@@ -196,7 +196,7 @@ func (c *Client) CreateClient(ctx context.Context, client OIDCClient) (string, e
 
 // ClientSecret is the subset of a Keycloak CredentialRepresentation returned by
 // the client-secret endpoint: the generated confidential-client secret value the
-// reconciler delivers to the consumer's Secret (ADR-20).
+// reconciler delivers to the consumer's Secret.
 type ClientSecret struct {
 	// Type is the credential type, e.g. "secret".
 	Type string `json:"type,omitempty"`
@@ -321,7 +321,7 @@ func (c *Client) UpdateProtocolMapper(ctx context.Context, clientUUID string, ma
 // clientRoleMapperConfig builds the desired oidc-usermodel-client-role-mapper
 // config: the target client for client-role mapping, the claim name, and the
 // token-claim/multivalued flags — the platform's quay-client-roles shape
-// retargeted to clientID (ADR-20).
+// retargeted to clientID.
 func clientRoleMapperConfig(clientID, claimName string) map[string]string {
 	return map[string]string{
 		"usermodel.clientRoleMapping.clientId": clientID,
@@ -353,7 +353,7 @@ func mapperMatchesDesired(existing ProtocolMapper, desiredType string, desiredCo
 // EnsureClientRoleMapper idempotently ensures an oidc-usermodel-client-role-mapper
 // named name is present on the client AND configured to emit clientID's client
 // roles into the claimName claim — the quay-client-roles shape retargeted to
-// this client (ADR-20).
+// this client.
 //
 // It is desired-state aware rather than name-only: a same-named mapper whose
 // type or programmed config drifts (e.g. a stale or hand-edited mapper pointing
@@ -472,7 +472,7 @@ func (c *Client) CreateClientRoleIfNotExists(ctx context.Context, clientUUID str
 // with a body of one role representation. The role must carry its ID and Name
 // (resolve via GetClientRole). This is the join that makes a member of the role
 // group hold the my-project-<role> client role, which the client's client-role
-// mapper then emits into the groups claim (ADR-20). Re-assigning an already-held
+// mapper then emits into the groups claim. Re-assigning an already-held
 // role is idempotent on Keycloak's side (204).
 func (c *Client) AssignClientRoleToGroup(ctx context.Context, groupID, clientUUID string, role ClientRole) error {
 	path := c.adminPath("/groups/" + url.PathEscape(groupID) + "/role-mappings/clients/" + url.PathEscape(clientUUID))

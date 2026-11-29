@@ -39,7 +39,7 @@ spec:
       openAPIV3Schema:
         description: |-
           User is the Schema for the users API. It pre-provisions a user
-          by email and configures the IdP link for first-login auto-link (ADR-20).
+          by email and configures the IdP link for first-login auto-link.
         properties:
           apiVersion:
             description: |-
@@ -62,13 +62,13 @@ spec:
             description: |-
               UserSpec defines the desired state of a User: a user
               pre-provisioned by email (only when necessary) and the IdP link that lets first
-              federated login auto-link the existing record (ADR-20). Group membership is
+              federated login auto-link the existing record. Group membership is
               managed separately by GroupMembership.
             properties:
               adopt:
                 description: |-
                   Adopt opts in to taking ownership of a pre-existing Keycloak user of the
-                  same email (the claim model, mirroring ADR-19's Organization). Default
+                  same email (the claim model, as quay.holos.run's Organization uses it). Default
                   false: a user this CR did not create and does not already own is a Conflict
                   (Ready=False, reason Conflict) and is never silently seized — Keycloak realm
                   users are a single global namespace while this CR is Kubernetes-namespaced.
@@ -173,7 +173,7 @@ spec:
             description: |-
               UserStatus defines the observed state of a User, following the
               Gateway-API status convention plus the durable ownership markers the claim
-              model requires (mirroring ADR-19).
+              model requires (as quay.holos.run's Organization does).
             properties:
               adopted:
                 description: |-

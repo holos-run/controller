@@ -1,12 +1,11 @@
 // Package keycloak is a focused REST client for the Keycloak 26.x Admin REST
 // API, covering exactly the realm, group, user, client, client-role, and
 // fine-grained-permission operations the holos-controller Instance,
-// Group, User, and Client reconcilers consume
-// (ADR-20).
+// Group, User, and Client reconcilers consume.
 //
 // The client authenticates to the Admin API with an OAuth2 client_credentials
 // grant against the instance's realm — a confidential service-account client
-// holding the scoped realm-management roles (ADR-20, "Admin credential") — and
+// holding the scoped realm-management roles — and
 // refreshes the bearer token internally as it nears expiry. It targets Keycloak
 // 26.x only (the platform runs 26.6.3): native subgroups via the children
 // endpoint and Fine-Grained Admin Permissions v2 group scope.
@@ -52,7 +51,7 @@ const adminPathPrefix = "/admin"
 
 // Credentials carries the OAuth2 client_credentials grant material the client
 // authenticates the Admin API with: a confidential service-account client's ID
-// and secret in the instance's realm (ADR-20's preferred admin credential). The
+// and secret in the instance's realm (the preferred admin credential). The
 // optional TokenURL overrides the derived token endpoint for an out-of-cluster
 // target whose token path differs from the conventional
 // {baseURL}/realms/{realm}/protocol/openid-connect/token.

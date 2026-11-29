@@ -141,7 +141,7 @@ func (c *Client) findAuthzByName(ctx context.Context, permClientUUID, kindSuffix
 // scopes over the groups named in Resources to the custodian group policy via
 // POST .../authz/resource-server/permission/scope, and returns its UUID. This
 // is the object that actually grants a custodian group the
-// membership scope over a role group (ADR-20), and the
+// membership scope over a role group, and the
 // only object this client creates against the group being delegated: Keycloak
 // creates the backing authorization resource for each entry in Resources
 // itself. Scopes may be named rather than given by id; Keycloak resolves them.

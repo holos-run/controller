@@ -7,7 +7,7 @@ import (
 // ClientRoleReference names a client role a group confers on its members: the
 // role named by Role scoped to a Keycloak client. A member of a group carrying
 // this reference holds that client role, which reaches the named client's token
-// via that client's per-client client-role mapper (ADR-20). It is shared by
+// via that client's per-client client-role mapper. It is shared by
 // Group (the roles a group confers) and Client (the roles a
 // client defines).
 //
@@ -18,7 +18,7 @@ import (
 // the path for conferring a role on a client that has no same-namespace
 // Client CR (e.g. a platform client such as the in-cluster Quay client
 // https://quay.holos.internal), so the role surfaces in that client's token via its
-// per-client client-role mapper (ADR-20).
+// per-client client-role mapper.
 //
 // +kubebuilder:validation:XValidation:rule="has(self.clientRef) != has(self.clientId)",message="exactly one of clientRef or clientId must be set"
 type ClientRoleReference struct {
@@ -54,7 +54,7 @@ type ClientRoleReference struct {
 }
 
 // CustodianReference names a custodian group that may manage the membership of
-// the group declaring it (ADR-3's custodian-approved membership model, ADR-20).
+// the group declaring it (the custodian-approved membership model).
 // Members of the referenced custodian group may find the declaring group and
 // add or remove memberships through the Admin Console user's Groups tab. They may
 // also view existing users throughout the realm and details of other delegated
@@ -74,10 +74,10 @@ type CustodianReference struct {
 
 // GroupSpec defines the desired state of a Group: a (possibly
 // nested) Keycloak group, the client roles its members hold, and the custodian
-// group(s) that may manage its membership (ADR-20). Keycloak realm groups are a
+// group(s) that may manage its membership. Keycloak realm groups are a
 // single global namespace while this CR is Kubernetes-namespaced, so ownership
-// is tracked via a durable claim marker on status (mirroring ADR-19's claim
-// model).
+// is tracked via a durable claim marker on status (the claim model quay.holos.run's
+// Organization uses).
 type GroupSpec struct {
 	// Path is the group's full Keycloak group path (e.g.
 	// projects/my-project/roles/owner). It is the group's durable identity and is
@@ -97,7 +97,7 @@ type GroupSpec struct {
 	// ClientRoles optionally lists the client roles every member of this group
 	// holds. Each entry names its target client by EXACTLY ONE of clientRef (a
 	// same-namespace Client CR) or clientId (a Keycloak clientId directly —
-	// the ADR-20 "Quay use case", for the platform-reserved Quay client where no
+	// the Quay use case, for the platform-reserved Quay client where no
 	// tenant CR exists), plus the role name. A member of the group thereby holds the
 	// named client roles, which reach the target client's token via that client's
 	// per-client client-role mapper. The direct clientId path is tightly bounded
@@ -110,7 +110,7 @@ type GroupSpec struct {
 	ClientRoles []ClientRoleReference `json:"clientRoles,omitempty"`
 
 	// Custodians optionally lists the custodian group(s) whose members may manage
-	// this group's membership (ADR-3's custodian model). An empty or omitted list
+	// this group's membership (the custodian model). An empty or omitted list
 	// means no delegated custodian management is configured for this group.
 	//
 	// +optional
@@ -118,9 +118,9 @@ type GroupSpec struct {
 	Custodians []CustodianReference `json:"custodians,omitempty"`
 
 	// Adopt opts in to taking ownership of a pre-existing, externally-created
-	// Keycloak group at the same path (the claim model, mirroring ADR-19's
-	// Organization). Default false: a group this CR did not create and does not
-	// already own is a Conflict (Ready=False, reason Conflict) and is never
+	// Keycloak group at the same path (the claim model, as quay.holos.run's
+	// Organization uses it). Default false: a group this CR did not create and
+	// does not already own is a Conflict (Ready=False, reason Conflict) and is never
 	// silently seized — Keycloak realm groups are a single global namespace while
 	// this CR is Kubernetes-namespaced, so without this guard a namespaced tenant
 	// CR could take over a platform or another tenant's group by path. Set adopt:
@@ -143,7 +143,7 @@ type GroupSpec struct {
 
 // GroupStatus defines the observed state of a Group, following
 // the Gateway-API status convention plus the durable ownership marker the claim
-// model requires (mirroring ADR-19).
+// model requires (as quay.holos.run's Organization does).
 type GroupStatus struct {
 	// Conditions represent the latest available observations of the group's
 	// state.
@@ -161,9 +161,9 @@ type GroupStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Created is the durable ownership marker of the claim model (mirroring
-	// ADR-19): it records whether this CR created the Keycloak group (true) versus
-	// adopted or has not yet provisioned one (false). It is the controller-managed
+	// Created is the durable ownership marker of the claim model (as
+	// quay.holos.run's Organization keeps it): it records whether this CR
+	// created the Keycloak group (true) versus adopted or has not yet provisioned one (false). It is the controller-managed
 	// owner record persisted on the resource's own status so it survives
 	// controller restarts; the finalizer deletes the Keycloak group only when
 	// Created is true, never an adopted group.
@@ -254,7 +254,7 @@ type GroupStatus struct {
 
 // Group is the Schema for the groups API. It manages a (possibly
 // nested) Keycloak group, the client roles its members hold, and the custodian
-// group(s) that may manage its membership (ADR-20).
+// group(s) that may manage its membership.
 type Group struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
