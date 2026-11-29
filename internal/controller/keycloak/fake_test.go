@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/holos-run/aavis-ops/internal/keycloak"
+	"go.holos.run/controller/internal/keycloak"
 )
 
 // fakeClient is a recording, in-memory stand-in for the Keycloak Admin

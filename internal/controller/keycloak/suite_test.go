@@ -23,8 +23,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
-	keycloakv1alpha1 "github.com/holos-run/aavis-ops/api/keycloak/v1alpha1"
-	securityv1alpha1 "github.com/holos-run/aavis-ops/api/security/v1alpha1"
+	keycloakv1alpha1 "go.holos.run/controller/api/keycloak/v1alpha1"
+	securityv1alpha1 "go.holos.run/controller/api/security/v1alpha1"
 )
 
 // validTestCABundle generates a real, parseable PEM-encoded x509 certificate so

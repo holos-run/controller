@@ -11,8 +11,8 @@ package quay
 import (
 	"time"
 
-	quayv1alpha1 "github.com/holos-run/aavis-ops/api/quay/v1alpha1"
-	ctrlshared "github.com/holos-run/aavis-ops/internal/controller/shared"
+	quayv1alpha1 "go.holos.run/controller/api/quay/v1alpha1"
+	ctrlshared "go.holos.run/controller/internal/controller/shared"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )

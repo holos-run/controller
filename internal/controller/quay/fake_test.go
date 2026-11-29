@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/holos-run/aavis-ops/internal/quay"
+	"go.holos.run/controller/internal/quay"
 )
 
 // fakeOrgClient is a recording, in-memory stand-in for the Quay organization API

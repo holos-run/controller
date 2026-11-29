@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	keycloakv1alpha1 "github.com/holos-run/aavis-ops/api/keycloak/v1alpha1"
-	kcapi "github.com/holos-run/aavis-ops/internal/keycloak"
+	keycloakv1alpha1 "go.holos.run/controller/api/keycloak/v1alpha1"
+	kcapi "go.holos.run/controller/internal/keycloak"
 )
 
 func TestCustodianAggregateScopesAndLifecycle(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/holos-run/aavis-ops/internal/quay"
+	"go.holos.run/controller/internal/quay"
 )
 
 // fakeRepoStore is the in-memory state a fakeRepoClient maintains for one

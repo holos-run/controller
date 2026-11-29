@@ -11,7 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-const keycloakAPITypePackage = "github.com/holos-run/aavis-ops/api/keycloak/v1alpha1"
+const keycloakAPITypePackage = "go.holos.run/controller/api/keycloak/v1alpha1"
 
 // keycloakAdminEventResourceTypes vendors org.keycloak.events.admin.ResourceType
 // from Keycloak 26.6.3:

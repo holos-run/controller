@@ -5,8 +5,8 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	quayv1alpha1 "github.com/holos-run/aavis-ops/api/quay/v1alpha1"
-	ctrlshared "github.com/holos-run/aavis-ops/internal/controller/shared"
+	quayv1alpha1 "go.holos.run/controller/api/quay/v1alpha1"
+	ctrlshared "go.holos.run/controller/internal/controller/shared"
 )
 
 // Credential Secret keys. The Quay superuser OAuth-Application credential Secret

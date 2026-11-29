@@ -22,10 +22,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	keycloakv1alpha1 "github.com/holos-run/aavis-ops/api/keycloak/v1alpha1"
-	ctrlshared "github.com/holos-run/aavis-ops/internal/controller/shared"
-	"github.com/holos-run/aavis-ops/internal/keycloak"
-	"github.com/holos-run/aavis-ops/internal/referencegrant"
+	keycloakv1alpha1 "go.holos.run/controller/api/keycloak/v1alpha1"
+	ctrlshared "go.holos.run/controller/internal/controller/shared"
+	"go.holos.run/controller/internal/keycloak"
+	"go.holos.run/controller/internal/referencegrant"
 )
 
 const (

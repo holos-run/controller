@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	quayv1alpha1 "github.com/holos-run/aavis-ops/api/quay/v1alpha1"
-	"github.com/holos-run/aavis-ops/internal/quay"
+	quayv1alpha1 "go.holos.run/controller/api/quay/v1alpha1"
+	"go.holos.run/controller/internal/quay"
 )
 
 // managedTeamPrefix is the human-readable prefix of the description stamped on

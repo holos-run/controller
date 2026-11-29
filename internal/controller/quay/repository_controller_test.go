@@ -16,8 +16,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	quayv1alpha1 "github.com/holos-run/aavis-ops/api/quay/v1alpha1"
-	"github.com/holos-run/aavis-ops/internal/quay"
+	quayv1alpha1 "go.holos.run/controller/api/quay/v1alpha1"
+	"go.holos.run/controller/internal/quay"
 )
 
 // newRepoReconciler builds a RepositoryReconciler wired to the envtest client and

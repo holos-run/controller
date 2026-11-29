@@ -4,8 +4,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	ctrlshared "github.com/holos-run/aavis-ops/internal/controller/shared"
-	"github.com/holos-run/aavis-ops/internal/keycloak"
+	ctrlshared "go.holos.run/controller/internal/controller/shared"
+	"go.holos.run/controller/internal/keycloak"
 )
 
 // Custom controller metrics (AC #3). These supplement controller-runtime's

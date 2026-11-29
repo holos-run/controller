@@ -13,9 +13,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
-	keycloakv1alpha1 "github.com/holos-run/aavis-ops/api/keycloak/v1alpha1"
-	ctrlshared "github.com/holos-run/aavis-ops/internal/controller/shared"
-	"github.com/holos-run/aavis-ops/internal/keycloak"
+	keycloakv1alpha1 "go.holos.run/controller/api/keycloak/v1alpha1"
+	ctrlshared "go.holos.run/controller/internal/controller/shared"
+	"go.holos.run/controller/internal/keycloak"
 )
 
 // InstanceClient is the seam the Instance reconciler drives Keycloak

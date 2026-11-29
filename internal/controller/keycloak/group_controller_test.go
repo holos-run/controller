@@ -10,8 +10,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	keycloakv1alpha1 "github.com/holos-run/aavis-ops/api/keycloak/v1alpha1"
-	securityv1alpha1 "github.com/holos-run/aavis-ops/api/security/v1alpha1"
+	keycloakv1alpha1 "go.holos.run/controller/api/keycloak/v1alpha1"
+	securityv1alpha1 "go.holos.run/controller/api/security/v1alpha1"
 )
 
 // readyInstance creates an Instance in ns with a Ready=True status so a
