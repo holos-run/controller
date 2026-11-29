@@ -15,7 +15,8 @@ reconcilers. Read the one for the directory you change.
   `security.holos.run` types. Their doc comments are the `kubectl explain`
   text and the CRD descriptions.
 - `cmd/holos-controller`: the manager. `cmd/release`: the release program the
-  Release workflow runs.
+  Release workflow runs. `.github/release-signers`: the public keys a release
+  tag may be signed by.
 - `internal/controller/{quay,keycloak,shared}`: the reconcilers and their
   shared plumbing. `internal/quay` and `internal/keycloak`: the REST clients.
   `internal/referencegrant`: the ReferenceGrant authorization helper.
@@ -39,6 +40,10 @@ reconcilers. Read the one for the directory you change.
   a comment, every workflow starts from `permissions: {}`, and every checkout
   sets `persist-credentials: false`. Workflow behaviour belongs in a Go program,
   not in YAML.
-- Releases are tags `vX.Y.Z` made only by the Release workflow; never push a
-  release tag by hand.
+- A release is a signed, annotated tag `vX.Y.Z` a maintainer pushes on the head
+  of `main`, then the Release workflow dispatched with that version; the
+  workflow verifies the tag and never creates one. It accepts only a signature
+  by a key in `.github/release-signers/<long key ID>.asc`. Never move, delete
+  or re-push a release tag, and never commit a private key, not even a test
+  one: the tests generate theirs.
 - Commit with `git commit -s`: every commit needs a DCO sign-off.
