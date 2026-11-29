@@ -72,11 +72,12 @@ type GroupClient interface {
 	// GetClientRole fetches one client role by name (notably its UUID, needed to
 	// assign it to a group); a missing role reports keycloak.IsNotFound.
 	GetClientRole(ctx context.Context, clientUUID, roleName string) (*keycloak.ClientRole, error)
-	// CreateClientRoleIfNotExists creates a client role on the client, treating an
-	// already-existing role as success (idempotent). The group reconciler ensures
-	// the conferred role exists before assigning it on the direct clientId path,
-	// where no Client CR is responsible for creating the role.
-	CreateClientRoleIfNotExists(ctx context.Context, clientUUID string, role keycloak.ClientRole) error
+	// EnsureClientRole returns the client role, creating it first when it is
+	// missing (idempotent). It reads before it creates, so an existing role on an
+	// internal client such as realm-management, where Keycloak forbids the create,
+	// still resolves. The group reconciler ensures the conferred role on the direct
+	// clientId path, where no Client CR is responsible for creating the role.
+	EnsureClientRole(ctx context.Context, clientUUID string, role keycloak.ClientRole) (*keycloak.ClientRole, error)
 	// AssignClientRoleToGroup grants the client role to the group; re-assigning an
 	// already-held role is idempotent on Keycloak's side.
 	AssignClientRoleToGroup(ctx context.Context, groupID, clientUUID string, role keycloak.ClientRole) error
@@ -440,17 +441,19 @@ func (r *GroupReconciler) conferClientRoles(ctx context.Context, kc GroupClient,
 		// (spec.clientRoles); the group must NOT silently expand it, so the role is
 		// resolved get-only and a missing role is a hard error the operator fixes by
 		// declaring it on the Client.
+		var role *keycloak.ClientRole
 		if directTarget {
-			createRoleErr := kc.CreateClientRoleIfNotExists(ctx, oidc.ID, keycloak.ClientRole{Name: ref.Role})
-			recordKeycloakAPI(opCreateClientRole, createRoleErr)
-			if createRoleErr != nil {
-				return mutated, fmt.Errorf("ensuring client role %q on Keycloak client %q: %w", ref.Role, clientID, createRoleErr)
+			role, err = kc.EnsureClientRole(ctx, oidc.ID, keycloak.ClientRole{Name: ref.Role})
+			recordKeycloakAPI(opCreateClientRole, err)
+			if err != nil {
+				return mutated, fmt.Errorf("ensuring client role %q on Keycloak client %q: %w", ref.Role, clientID, err)
 			}
-		}
-		role, err := kc.GetClientRole(ctx, oidc.ID, ref.Role)
-		recordKeycloakAPI(opGetClientRole, err)
-		if err != nil {
-			return mutated, fmt.Errorf("getting client role %q on Keycloak client %q: %w", ref.Role, clientID, err)
+		} else {
+			role, err = kc.GetClientRole(ctx, oidc.ID, ref.Role)
+			recordKeycloakAPI(opGetClientRole, err)
+			if err != nil {
+				return mutated, fmt.Errorf("getting client role %q on Keycloak client %q: %w", ref.Role, clientID, err)
+			}
 		}
 		key := managedRoleKey(clientID, ref.Role)
 		desired[key] = roleTarget{clientUUID: oidc.ID, role: *role}

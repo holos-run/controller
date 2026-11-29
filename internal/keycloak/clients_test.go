@@ -2,6 +2,7 @@ package keycloak
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -341,16 +342,123 @@ func TestCreateClientRole(t *testing.T) {
 	}
 }
 
-func TestCreateClientRoleIfNotExistsSwallowsConflict(t *testing.T) {
-	h := &recordingHandler{
-		t: t, wantMethod: http.MethodPost, wantPath: clientsBase + "/uuid-1/roles",
-		status:   http.StatusConflict,
-		respBody: `{"errorMessage":"Role with name my-project-owner already exists"}`,
-	}
-	c, _ := newTestClient(t, h)
+// roleEnsureServer fakes the two client-role endpoints EnsureClientRole uses.
+// Each GET of the role answers with the next entry of getStatuses (the last
+// repeats) and the role body on 200; every POST answers postStatus. It counts
+// the requests so a test can assert which were sent.
+type roleEnsureServer struct {
+	t           *testing.T
+	getStatuses []int
+	postStatus  int
+	gets, posts int
+}
 
-	if err := c.CreateClientRoleIfNotExists(context.Background(), "uuid-1", ClientRole{Name: "my-project-owner"}); err != nil {
-		t.Fatalf("CreateClientRoleIfNotExists should swallow 409, got %v", err)
+func (s *roleEnsureServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == tokenPath {
+		writeToken(w)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == clientsBase+"/uuid-1/roles/manage-clients":
+		status := s.getStatuses[min(s.gets, len(s.getStatuses)-1)]
+		s.gets++
+		w.WriteHeader(status)
+		if status == http.StatusOK {
+			_, _ = io.WriteString(w, `{"id":"r1","name":"manage-clients","clientRole":true,"containerId":"uuid-1"}`)
+		} else {
+			_, _ = io.WriteString(w, `{"error":"simulated"}`)
+		}
+	case r.Method == http.MethodPost && r.URL.Path == clientsBase+"/uuid-1/roles":
+		s.posts++
+		w.WriteHeader(s.postStatus)
+	default:
+		s.t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusTeapot)
+	}
+}
+
+// isAPIError returns a matcher for an *APIError from the given method and status.
+func isAPIError(method string, status int) func(error) bool {
+	return func(err error) bool {
+		var ae *APIError
+		return errors.As(err, &ae) && ae.Method == method && ae.StatusCode == status
+	}
+}
+
+func TestEnsureClientRole(t *testing.T) {
+	tests := []struct {
+		name        string
+		getStatuses []int
+		postStatus  int
+		wantErr     func(error) bool
+		wantGets    int
+		wantPosts   int
+	}{
+		{
+			// An internal client such as realm-management forbids the POST for every
+			// admin role, but the existing role reads fine: no POST may be sent.
+			name:        "existing role on internal client resolves without create",
+			getStatuses: []int{http.StatusOK},
+			postStatus:  http.StatusForbidden,
+			wantGets:    1,
+		},
+		{
+			name:        "missing role is created and read back",
+			getStatuses: []int{http.StatusNotFound, http.StatusOK},
+			postStatus:  http.StatusCreated,
+			wantGets:    2, wantPosts: 1,
+		},
+		{
+			name:        "concurrent creator conflict is success",
+			getStatuses: []int{http.StatusNotFound, http.StatusOK},
+			postStatus:  http.StatusConflict,
+			wantGets:    2, wantPosts: 1,
+		},
+		{
+			name:        "missing role on internal client surfaces the forbidden create",
+			getStatuses: []int{http.StatusNotFound},
+			postStatus:  http.StatusForbidden,
+			wantErr:     isAPIError(http.MethodPost, http.StatusForbidden),
+			wantGets:    1, wantPosts: 1,
+		},
+		{
+			name:        "server error on read is returned without create",
+			getStatuses: []int{http.StatusInternalServerError},
+			postStatus:  http.StatusCreated,
+			wantErr:     isAPIError(http.MethodGet, http.StatusInternalServerError),
+			wantGets:    1,
+		},
+		{
+			name:        "forbidden read is returned without create",
+			getStatuses: []int{http.StatusForbidden},
+			postStatus:  http.StatusCreated,
+			wantErr:     isAPIError(http.MethodGet, http.StatusForbidden),
+			wantGets:    1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := &roleEnsureServer{t: t, getStatuses: tt.getStatuses, postStatus: tt.postStatus}
+			c, _ := newTestClient(t, srv)
+
+			role, err := c.EnsureClientRole(context.Background(), "uuid-1", ClientRole{Name: "manage-clients"})
+			if tt.wantErr != nil {
+				if !tt.wantErr(err) {
+					t.Fatalf("EnsureClientRole error = %v, want a matching error", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("EnsureClientRole: %v", err)
+				}
+				if role == nil || role.ID != "r1" || role.Name != "manage-clients" {
+					t.Errorf("role = %+v, want id r1 name manage-clients", role)
+				}
+			}
+			if srv.gets != tt.wantGets || srv.posts != tt.wantPosts {
+				t.Errorf("requests: gets = %d, posts = %d; want gets = %d, posts = %d", srv.gets, srv.posts, tt.wantGets, tt.wantPosts)
+			}
+		})
 	}
 }
 

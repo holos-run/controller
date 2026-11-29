@@ -127,6 +127,10 @@ type fakeClient struct {
 	// clientRolesByClient records, per "<clientUUID>", the set of role names
 	// created on that client, so a test asserts client-role convergence.
 	createdClientRoles map[string]map[string]bool
+	// forbidRoleCreate marks client UUIDs on which a role create is refused with
+	// 403, modeling an internal client such as realm-management, where Keycloak
+	// forbids the create for every admin role.
+	forbidRoleCreate map[string]bool
 	// roleMappers records each clientUUID the client-role mapper was ensured on.
 	roleMappers map[string]bool
 	// clientSecrets maps a clientUUID to the generated confidential secret value
@@ -165,6 +169,7 @@ func newFakeClient(existingGroups ...string) *fakeClient {
 		federatedLinks:       map[string]string{},
 		passwords:            map[string]fakePassword{},
 		createdClientRoles:   map[string]map[string]bool{},
+		forbidRoleCreate:     map[string]bool{},
 		roleMappers:          map[string]bool{},
 		clientSecrets:        map[string]string{},
 		createdClientAttrs:   map[string]map[string]string{},
@@ -791,24 +796,30 @@ func (f *fakeClient) DeleteClient(ctx context.Context, clientUUID string) error 
 	return notFoundErr("/clients/" + clientUUID)
 }
 
-func (f *fakeClient) CreateClientRoleIfNotExists(ctx context.Context, clientUUID string, role keycloak.ClientRole) error {
+func (f *fakeClient) EnsureClientRole(ctx context.Context, clientUUID string, role keycloak.ClientRole) (*keycloak.ClientRole, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.record("CreateClientRole:" + clientUUID + "/" + role.Name)
-	if f.createdClientRoles[clientUUID] == nil {
-		f.createdClientRoles[clientUUID] = map[string]bool{}
-	}
-	f.createdClientRoles[clientUUID][role.Name] = true
-	// Register the role so a subsequent GetClientRole resolves it — modeling
-	// Keycloak's create-then-readable behavior, so a test that does NOT pre-seed the
-	// role still exercises the group reconciler's create-then-get path. Assign a
-	// synthetic UUID only when the role is not already present (idempotent).
+	f.record("EnsureClientRole:" + clientUUID + "/" + role.Name)
+	// Model the read-first ensure: an existing role is returned without a create,
+	// and a missing one is created (recorded as CreateClientRole) and registered
+	// under a synthetic UUID, so a test that does NOT pre-seed the role still
+	// exercises the create path.
 	key := clientUUID + "/" + role.Name
-	if _, ok := f.clientRoles[key]; !ok {
+	id, ok := f.clientRoles[key]
+	if !ok {
+		f.record("CreateClientRole:" + key)
+		if f.forbidRoleCreate[clientUUID] {
+			return nil, &keycloak.APIError{StatusCode: http.StatusForbidden, Method: http.MethodPost, Path: "/clients/" + clientUUID + "/roles", Message: "HTTP 403 Forbidden"}
+		}
+		if f.createdClientRoles[clientUUID] == nil {
+			f.createdClientRoles[clientUUID] = map[string]bool{}
+		}
+		f.createdClientRoles[clientUUID][role.Name] = true
 		f.nextGroupID++
-		f.clientRoles[key] = "role-" + strconv.Itoa(f.nextGroupID)
+		id = "role-" + strconv.Itoa(f.nextGroupID)
+		f.clientRoles[key] = id
 	}
-	return nil
+	return &keycloak.ClientRole{ID: id, Name: role.Name, ContainerID: clientUUID}, nil
 }
 
 func (f *fakeClient) EnsureClientRoleMapper(ctx context.Context, clientUUID, name, clientID, claimName string) error {
