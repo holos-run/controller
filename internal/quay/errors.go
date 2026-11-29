@@ -33,6 +33,10 @@ type APIError struct {
 	// duplicate records Quay's non-409 already-exists signal while preserving
 	// StatusCode as the wire status for operator diagnostics.
 	duplicate bool
+	// absent records Quay's non-404 not-found signal, such as the 400 its
+	// robot endpoints answer for a missing robot, while preserving StatusCode
+	// as the wire status for operator diagnostics.
+	absent bool
 }
 
 // Error implements the error interface.
@@ -48,10 +52,12 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("%s %s %s: unexpected status %d: %s", prefix, e.Method, e.Path, e.StatusCode, msg)
 }
 
-// IsNotFound reports whether the API responded 404 Not Found. Reconcilers use
-// this to branch between create and update.
+// IsNotFound reports whether the API responded 404 Not Found, or with another
+// status an endpoint uses to say the resource does not exist (see
+// mapAbsentRobotToNotFound). Reconcilers use this to branch between create and
+// update.
 func (e *APIError) IsNotFound() bool {
-	return e.StatusCode == http.StatusNotFound
+	return e.StatusCode == http.StatusNotFound || e.absent
 }
 
 // IsConflict reports whether the API responded with an already-exists status.
@@ -105,6 +111,29 @@ func mapDuplicateToConflict(err error) error {
 	return err
 }
 
+// mapAbsentRobotToNotFound normalizes Quay's missing-robot signaling. Quay's
+// robot endpoints raise NotFound for a missing robot, but Quay 3.17 answers it
+// as HTTP 400 {"message":"Could not find robot with specified username"} rather
+// than 404. This marks such an *APIError as not found while preserving the wire
+// status; any other 400, such as a malformed request, still errors.
+func mapAbsentRobotToNotFound(err error) error {
+	var ae *APIError
+	if !errors.As(err, &ae) {
+		return err
+	}
+	if ae.StatusCode == http.StatusBadRequest && isAbsentRobotMessage(ae.Message, ae.Body) {
+		ae.absent = true
+	}
+	return err
+}
+
+// isAbsentRobotMessage reports whether a Quay error message or body names a
+// robot that does not exist.
+func isAbsentRobotMessage(message, body string) bool {
+	hay := strings.ToLower(message + " " + body)
+	return strings.Contains(hay, "could not find robot")
+}
+
 // isAmbiguousNotificationDelete reports whether err is an *APIError describing
 // Quay's generic delete-notification 400. Callers must prove absence with
 // ListNotifications before treating it as success.
@@ -149,7 +178,8 @@ func isAbsentTeam(err error) bool {
 // isDuplicateMessage reports whether a Quay error message or body unambiguously
 // indicates an already-exists conflict. Quay phrases these inconsistently across
 // endpoints: organization and repository creation both say "already
-// exists"/"already taken"/"already in use".
+// exists"/"already taken"/"already in use", and robot creation says "Existing
+// robot with name: <org>+<shortname>".
 //
 // It deliberately does NOT match Quay's repository-create "Could not create
 // repository" 400, which is a *generic* create failure (the repo may well be
@@ -162,7 +192,8 @@ func isDuplicateMessage(message, body string) bool {
 	return strings.Contains(hay, "already exists") ||
 		strings.Contains(hay, "already taken") ||
 		strings.Contains(hay, "already in use") ||
-		strings.Contains(hay, "already a member")
+		strings.Contains(hay, "already a member") ||
+		strings.Contains(hay, "existing robot with name")
 }
 
 func truncateString(s string, limit int) string {
