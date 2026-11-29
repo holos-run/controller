@@ -1,8 +1,7 @@
 # Controller contracts
 
-These rules apply to reconcilers under `internal/controller/`. ADR-22 and the
-group ADRs hold their rationale; `internal/controller/quay/` is the worked
-example.
+These rules apply to reconcilers under `internal/controller/`.
+`internal/controller/quay/` is the worked example.
 
 ## Reconciliation
 
@@ -13,8 +12,7 @@ example.
   failures.
 - **Check:** Add focused reconciler tests for dependency waits, watches, stale
   generations, and terminal failures.
-- **Reference:** [ADR-22](../../docs/adr/ADR-22.md) and
-  `internal/controller/quay/organization_controller.go`.
+- **Reference:** `internal/controller/quay/organization_controller.go`.
 
 ## Status, events, and mutations
 
@@ -25,8 +23,7 @@ example.
   that stamp and `lastDriftTime`.
 - **Check:** Cover status patches, condition-event transitions, partial failure,
   and drift-remediation stamps in focused reconciler tests.
-- **Reference:** [ADR-22](../../docs/adr/ADR-22.md#drift-observability-status-for-external-resource-crs)
-  and `internal/controller/shared/status.go`.
+- **Reference:** `internal/controller/shared/status.go`.
 
 ## External-resource ownership
 
@@ -36,12 +33,11 @@ example.
   consistently.
 - **Check:** Cover claim conflicts, adoption, release, delete, and orphan paths
   in the relevant controller package.
-- **Reference:** [ADR-22](../../docs/adr/ADR-22.md#adopt--preserve-lifecycle-contract-for-external-resource-crs)
-  and `internal/controller/quay/`.
+- **Reference:** `internal/controller/quay/`.
 
 ## Shared code
 
 - **Rule:** Put a helper needed across controller groups in
   `internal/controller/shared`; do not make a divergent group-local copy.
 - **Check:** Run focused package tests after changing shared plumbing.
-- **Reference:** `internal/controller/shared/` and [ADR-18](../../docs/adr/ADR-18.md).
+- **Reference:** `internal/controller/shared/`.
