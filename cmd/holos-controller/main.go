@@ -10,7 +10,7 @@
 // assumes, and it keeps the manager legible to the kubebuilder toolchain.
 //
 // The manager starts, serves health and Prometheus metrics endpoints, registers
-// the scheme, and runs the Organization (HOL-1311) and Repository (HOL-1312)
+// the scheme, and runs the Organization and Repository
 // reconcilers.
 package main
 
@@ -34,7 +34,7 @@ import (
 	quaycontroller "go.holos.run/controller/internal/controller/quay"
 )
 
-// RBAC the manager needs once the reconcilers land (HOL-1311, HOL-1312): full
+// RBAC the manager needs once the reconcilers land: full
 // control over the quay.holos.run resources and their status, read-only access
 // to security.holos.run ReferenceGrants (declarative cross-namespace policy the
 // authorization helper lists — no reconciler, so get;list;watch only), read
@@ -46,7 +46,7 @@ import (
 // Secrets are limited to get and create (never list/watch): the reconcilers
 // resolve only the specific credential/webhook-URL Secrets a CR names, via the
 // manager's non-caching APIReader, so the controller never enumerates Secrets
-// cluster-wide. The create verb (HOL-1347) is for the Client reconciler's
+// cluster-wide. The create verb is for the Client reconciler's
 // generate-once delivery of a confidential client's secret into the Secret named
 // by the resource's spec.secretRef; it create-if-absent only and never updates an
 // existing Secret, so the delivered value stays stable (the Runtime Secret
@@ -83,8 +83,8 @@ func init() {
 	// Register the Kubernetes core types and the quay.holos.run,
 	// keycloak.holos.run, and security.holos.run API groups so the manager's
 	// client and cache can serve all of them. The keycloak.holos.run group is
-	// registered-but-unreconciled in this phase (HOL-1344) — its reconcilers land
-	// in later phases (HOL-1346, HOL-1347) — so the CRDs install and the binary
+	// registered-but-unreconciled in this phase — its reconcilers land
+	// in later phases — so the CRDs install and the binary
 	// compiles with the group in the scheme. The security group's ReferenceGrant
 	// has no reconciler — it is declarative policy the authorization helper reads —
 	// but it must be in the scheme for the client to list it.
@@ -148,12 +148,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Register the Organization reconciler (HOL-1311). It resolves the Quay
+	// Register the Organization reconciler. It resolves the Quay
 	// superuser credential from the controller's own namespace — read from
-	// POD_NAMESPACE (the downward API, set by the deployment in HOL-1313) and
+	// POD_NAMESPACE (the downward API, set by the deployment) and
 	// otherwise defaulting to holos-controller — so leaving Namespace empty lets
-	// SetupWithManager pick the env up. The Repository reconciler is wired in
-	// HOL-1312.
+	// SetupWithManager pick the env up. The Repository reconciler is wired
+	// below.
 	if err := (&quaycontroller.OrganizationReconciler{
 		Client: mgr.GetClient(),
 	}).SetupWithManager(mgr); err != nil {
@@ -161,7 +161,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Register the Repository reconciler (HOL-1312). Like the Organization
+	// Register the Repository reconciler. Like the Organization
 	// reconciler it resolves the Quay credential from the controller's own
 	// namespace (POD_NAMESPACE / holos-controller default), so leaving Namespace
 	// empty lets SetupWithManager pick the env up. It additionally resolves the
@@ -174,11 +174,11 @@ func main() {
 	}
 
 	// Register the keycloak.holos.run Instance and Group
-	// reconcilers (HOL-1346). Like the quay reconcilers they resolve the Keycloak
+	// reconcilers. Like the quay reconcilers they resolve the Keycloak
 	// admin credential from the controller's own namespace (POD_NAMESPACE /
 	// holos-controller default), so leaving Namespace empty lets SetupWithManager
-	// pick the env up. The User and Client reconcilers are wired in
-	// HOL-1347.
+	// pick the env up. The User and Client reconcilers are wired
+	// below.
 	if err := (&keycloakcontroller.InstanceReconciler{
 		Client: mgr.GetClient(),
 	}).SetupWithManager(mgr); err != nil {
@@ -200,7 +200,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Register the User reconciler (HOL-1347). It pre-provisions a user by
+	// Register the User reconciler. It pre-provisions a user by
 	// email and configures the IdP federated-identity link for first-login
 	// auto-link, resolving the Keycloak admin credential from the controller's own
 	// namespace like the reconcilers above.
@@ -211,7 +211,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Register the Client reconciler (HOL-1347). It manages the URL-named
+	// Register the Client reconciler. It manages the URL-named
 	// OIDC client, its client roles, and the client-role→groups-claim mapper, and
 	// for a confidential client delivers the generated secret (generate-once) to a
 	// Secret in the resource's namespace — the controller's first Secret-creating

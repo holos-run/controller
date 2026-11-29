@@ -42,7 +42,7 @@ spec:
             # namespace the manager actually runs in (controllerNamespace() reads
             # POD_NAMESPACE, defaulting to holos-controller). The Deployment does
             # NOT envFrom/mount a fixed credential Secret — credentials are
-            # resolved per-resource via credentialsSecretRef (HOL-1311).
+            # resolved per-resource via credentialsSecretRef.
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:

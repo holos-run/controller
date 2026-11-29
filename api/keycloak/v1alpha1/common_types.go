@@ -96,8 +96,7 @@ type InstanceReference struct {
 
 // Condition types surfaced on every keycloak.holos.run Kind's status. The
 // vocabulary follows the Gateway API convention (mirroring quay.holos.run);
-// condition semantics are built out by the reconcilers in later phases
-// (HOL-1346, HOL-1347).
+// condition semantics are built out by the reconcilers in later phases.
 const (
 	// ConditionAccepted reports whether the spec was accepted as valid and
 	// claimed by this resource (Gateway-API Accepted).
@@ -111,7 +110,7 @@ const (
 )
 
 // Condition reasons surfaced on keycloak.holos.run Kind status conditions. They
-// are the shared reason vocabulary the reconcilers (HOL-1346, HOL-1347) set on
+// are the shared reason vocabulary the reconcilers set on
 // the conditions above; declared here so the reasons stay consistent across
 // Kinds and are catchable as constants rather than literal strings.
 const (

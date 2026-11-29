@@ -151,7 +151,7 @@ type GroupReconciler struct {
 // ensure/adopt the nested group (claim model) → confer client roles → configure
 // custodian delegation → mark Ready. The reconciler is transparent: it manages
 // exactly the group path, client IDs, and role names declared in the spec,
-// reserving and refusing nothing on org-policy grounds (HOL-1421). Recoverable
+// reserving and refusing nothing on org-policy grounds. Recoverable
 // errors map to a False condition with an actionable reason and a Warning event,
 // and return an error so the request requeues with backoff.
 func (r *GroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
@@ -179,8 +179,7 @@ func (r *GroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 // reconcileNormal resolves the instance and credential, then creates or adopts
 // the Keycloak group and reconciles its roles and custodians. It provisions the
-// group at exactly the declared spec.path, reserving and refusing no paths
-// (HOL-1421).
+// group at exactly the declared spec.path, reserving and refusing no paths.
 func (r *GroupReconciler) reconcileNormal(ctx context.Context, logger logr.Logger, group *keycloakv1alpha1.Group) (ctrl.Result, error) {
 	instance, result, err := r.resolveInstance(ctx, group)
 	if instance == nil || err != nil {
@@ -402,7 +401,7 @@ func (s *stringSet) sorted() []string {
 // of the group hold the client role the client's role mapper emits into the groups
 // claim, ADR-20). The conferral is transparent: a clientRoles[] entry may name any
 // client by clientId and confer any role name — no client or role is reserved or
-// refused on org-policy grounds (HOL-1421). status.managedClientRoles is rewritten
+// refused on org-policy grounds. status.managedClientRoles is rewritten
 // to the new desired set so the next reconcile knows what it owns.
 func (r *GroupReconciler) conferClientRoles(ctx context.Context, kc GroupClient, group *keycloakv1alpha1.Group, groupID string) (bool, error) {
 	mutated := false
@@ -424,7 +423,7 @@ func (r *GroupReconciler) conferClientRoles(ctx context.Context, kc GroupClient,
 		// of its own (e.g. a platform client), so this reconciler ensures the conferred
 		// role exists below. The clientRef path defers role creation to the referenced
 		// Client's own reconciler (get-only resolution). Either path may name
-		// any client and confer any role name — conferral is transparent (HOL-1421).
+		// any client and confer any role name — conferral is transparent.
 		directTarget := ref.ClientID != ""
 		oidc, err := kc.FindClientByClientID(ctx, clientID)
 		recordKeycloakAPI(opFindClientByClientID, err)
@@ -552,7 +551,7 @@ func containsClientRole(roles []keycloak.ClientRole, want keycloak.ClientRole) b
 // managedRoleSep separates the clientId and role in a status.managedClientRoles
 // entry. It is a NUL byte, which cannot appear in a Keycloak OIDC clientId or
 // client-role name, so the encoding round-trips unambiguously even when the role
-// name (now fully general per HOL-1421) or the clientId (a URL) contains slashes.
+// name (now fully general) or the clientId (a URL) contains slashes.
 // The earlier "<clientId>/<role>" encoding split on the LAST slash, which mis-split
 // a role name containing a slash — resolving the wrong role on prune/release and
 // leaving a stale Keycloak role mapping. splitManagedRole still accepts that legacy
@@ -621,7 +620,7 @@ func clientRefDescription(ref keycloakv1alpha1.ClientRoleReference) string {
 // ref.ClientRef names a same-namespace Client CR whose spec.clientId is
 // the target, so the reference stays a valid Kubernetes object name even though
 // the Keycloak clientId is a URL. The CRD CEL rule guarantees exactly one of the
-// two is set. The controller reserves no client ID or role name (HOL-1421); the
+// two is set. The controller reserves no client ID or role name; the
 // conferral mechanics still differ by path (see conferClientRoles: the direct
 // clientId path ensures the role exists, the clientRef path resolves it get-only).
 func (r *GroupReconciler) resolveClientID(ctx context.Context, namespace string, ref keycloakv1alpha1.ClientRoleReference) (string, error) {

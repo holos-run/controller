@@ -259,8 +259,8 @@ func TestGroupReconcileAdoptAndConflict(t *testing.T) {
 	})
 }
 
-// TestGroupPreviouslyReservedPathsNowReconcile asserts the transparent contract
-// (HOL-1421): group paths the controller used to refuse on org-policy grounds
+// TestGroupPreviouslyReservedPathsNowReconcile asserts the transparent contract:
+// group paths the controller used to refuse on org-policy grounds
 // (the platform-* prefix, the bare "platform"/"authenticated" names, and the
 // Keycloak built-in role groups) are now provisioned verbatim — the group is
 // created at exactly the declared spec.path and the resource reports Ready/Created,
@@ -1327,13 +1327,13 @@ func TestGroupInstanceNotReady(t *testing.T) {
 	}
 }
 
-// TestGroupConfersArbitraryRoleByClientID is the transparency/round-trip test
-// required by HOL-1421: a Group with an arbitrary spec.path plus a
+// TestGroupConfersArbitraryRoleByClientID is the transparency/round-trip test:
+// a Group with an arbitrary spec.path plus a
 // clientRoles[] entry naming a client by clientId with an arbitrary role name
 // produces a Keycloak group at exactly that path with exactly that role conferred —
 // identical names, no prefix added/stripped, no allowlist, no project==namespace
 // check, no reserved-role refusal. It supersedes the former Quay-only direct-path
-// test (HOL-1350) now that the direct clientId path is fully general.
+// test now that the direct clientId path is fully general.
 func TestGroupConfersArbitraryRoleByClientID(t *testing.T) {
 	if shared == nil {
 		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make controller-test")
@@ -1413,7 +1413,7 @@ func TestGroupConfersArbitraryRoleByClientID(t *testing.T) {
 }
 
 // TestManagedRoleKeyRoundTrip is a pure unit test (no envtest) of the
-// status.managedClientRoles encoding (HOL-1421 review round 1): the transparent
+// status.managedClientRoles encoding: the transparent
 // reconciler allows arbitrary role names, so the encoding must round-trip a role or
 // clientId containing slashes unambiguously, and must still decode the legacy
 // "<clientId>/<role>" form written before the fix. A mis-decode resolves the wrong
@@ -1454,8 +1454,8 @@ func TestManagedRoleKeyRoundTrip(t *testing.T) {
 	}
 }
 
-// TestGroupLegacyManagedRoleNotPrunedOnUpgrade is the round-2 regression test
-// (HOL-1421): an in-cluster CR whose status.managedClientRoles was written by an
+// TestGroupLegacyManagedRoleNotPrunedOnUpgrade is the round-2 regression test:
+// an in-cluster CR whose status.managedClientRoles was written by an
 // older controller in the legacy "<clientId>/<role>" encoding must NOT have a
 // still-desired role revoked after upgrade. The reconciler canonicalizes the legacy
 // entry to the NUL encoding before the prune comparison, so the desired role matches

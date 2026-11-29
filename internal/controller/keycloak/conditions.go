@@ -1,7 +1,7 @@
 // Package keycloak holds the controller-runtime reconcilers for the
 // keycloak.holos.run API group (ADR-20): the Instance reconciler and the
-// Group reconciler (HOL-1346), with the User and Client
-// reconcilers landing in a later phase (HOL-1347). The reconcilers drive the
+// Group reconciler, with the User and Client
+// reconcilers landing in a later phase. The reconcilers drive the
 // target Keycloak realm through the internal/keycloak Admin REST client,
 // authenticating with the admin credential named by a resource's
 // credentialsSecretRef and resolved from the controller's own namespace.

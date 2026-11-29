@@ -122,7 +122,7 @@ type ClientReconciler struct {
 // instance (+ReferenceGrant) → resolve credential → ensure/update the client →
 // ensure client roles + mapper → deliver the confidential secret → mark Ready.
 // The reconciler is transparent: it manages exactly the clientId declared in the
-// spec, reserving and refusing no client IDs on org-policy grounds (HOL-1421).
+// spec, reserving and refusing no client IDs on org-policy grounds.
 func (r *ClientReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	logger := log.FromContext(ctx)
 	defer func() { recordReconcile(kindClient, retErr) }()
@@ -149,7 +149,7 @@ func (r *ClientReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res
 // reconcileNormal resolves the instance and credential, then applies the claim
 // model (create / adopt / conflict) before converging the client's roles, mapper,
 // and confidential secret delivery. It reconciles exactly the declared clientId,
-// reserving and refusing no client IDs (HOL-1421).
+// reserving and refusing no client IDs.
 func (r *ClientReconciler) reconcileNormal(ctx context.Context, logger logr.Logger, kclient *keycloakv1alpha1.Client) (ctrl.Result, error) {
 	instance, result, err := r.resolveInstance(ctx, kclient)
 	if instance == nil || err != nil {

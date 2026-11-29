@@ -103,7 +103,7 @@ spec:
 
                     The target client is named by EXACTLY ONE of ClientRef (a same-namespace
                     Client CR) or ClientID (a Keycloak clientId directly). The reconciler is
-                    transparent (HOL-1421): a reference may name ANY client and confer ANY role name
+                    transparent: a reference may name ANY client and confer ANY role name
                     — the controller reserves and refuses nothing on org-policy grounds. ClientID is
                     the path for conferring a role on a client that has no same-namespace
                     Client CR (e.g. a platform client such as the in-cluster Quay client
@@ -116,7 +116,7 @@ spec:
                         https://quay.holos.internal), bypassing same-namespace Client CR
                         resolution. It is the mechanism for conferring a role on a client that has no
                         same-namespace Client CR (such as a platform client). It may name any
-                        client and confer any role name — the controller reserves nothing (HOL-1421).
+                        client and confer any role name — the controller reserves nothing.
                         Mutually exclusive with ClientRef.
                       minLength: 1
                       type: string

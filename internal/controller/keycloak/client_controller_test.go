@@ -527,7 +527,7 @@ func TestClientReconcileSecretCollisionMissingKeyFails(t *testing.T) {
 }
 
 // TestClientReconcilePreviouslyReservedIDsNowReconcile asserts the transparent
-// contract (HOL-1421): clientIds the controller used to refuse on org-policy
+// contract: clientIds the controller used to refuse on org-policy
 // grounds (the platform argocd/kargo/quay clients and Keycloak built-ins like
 // realm-management) are now reconciled verbatim — the client is created in Keycloak
 // at exactly the declared clientId and the resource reports Ready/Created, with no

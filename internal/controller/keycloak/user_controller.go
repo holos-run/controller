@@ -720,7 +720,7 @@ func (r *UserReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // checkNoLegacyUserManagedGroups hard-blocks rollout when old User
-// objects still carry the removed status.managedGroups field. HOL-1458
+// objects still carry the removed status.managedGroups field. This controller
 // deliberately removes the user-side membership prune path, so clusters must
 // first apply the GroupMembership migration under the previous
 // controller until this legacy managed set is empty.
