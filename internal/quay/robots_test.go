@@ -27,3 +27,19 @@ func TestGetOrganizationRobotDecodesToken(t *testing.T) {
 		}
 	}
 }
+
+func TestRegenerateOrganizationRobotToken(t *testing.T) {
+	h := &recordingHandler{
+		t: t, wantMethod: http.MethodPost, wantPath: "/api/v1/organization/acme/robots/pusher/regenerate",
+		respBody: `{"name":"acme+pusher","token":"placeholder-new"}`,
+	}
+	c, _ := newTestClient(t, h)
+	r, err := c.RegenerateOrganizationRobotToken(t.Context(), "acme", "pusher")
+	if err != nil {
+		t.Fatalf("RegenerateOrganizationRobotToken: %v", err)
+	}
+	assertCommonRequest(t, h, false)
+	if r.Token != "placeholder-new" {
+		t.Errorf("token not decoded")
+	}
+}
