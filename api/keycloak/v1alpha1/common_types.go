@@ -130,6 +130,26 @@ const (
 	// ReasonReferenceNotGranted indicates a cross-namespace keycloak.holos.run
 	// reference is not authorized by a security.holos.run ReferenceGrant.
 	ReasonReferenceNotGranted = "ReferenceNotGranted"
+	// ReasonPasswordSecretNotGranted indicates a User's passwordSecretRef names a
+	// Secret in another namespace and no security.holos.run ReferenceGrant there
+	// allows the User to read that Secret by name.
+	ReasonPasswordSecretNotGranted = "PasswordSecretNotGranted"
+	// ReasonPasswordSecretNotFound indicates the Secret a User's
+	// passwordSecretRef names does not exist.
+	ReasonPasswordSecretNotFound = "PasswordSecretNotFound"
+	// ReasonPasswordSecretKeyNotFound indicates the Secret a User's
+	// passwordSecretRef names exists but has no value, or an empty value, under
+	// the referenced key.
+	ReasonPasswordSecretKeyNotFound = "PasswordSecretKeyNotFound"
+	// ReasonPasswordSecretInvalid indicates the value under a User's
+	// passwordSecretRef key is not valid UTF-8, so it cannot be a Keycloak
+	// password.
+	ReasonPasswordSecretInvalid = "PasswordSecretInvalid"
+	// ReasonPasswordRejected indicates Keycloak refused the password from a
+	// User's passwordSecretRef, typically under the realm's password policy.
+	// The controller does not retry with backoff; it tries again when the
+	// Secret or the User changes, checked at the next resync.
+	ReasonPasswordRejected = "PasswordRejected"
 	// ReasonInstanceMismatch indicates a GroupMembership's instanceRef
 	// does not match the referenced Group's instanceRef after namespace
 	// defaulting, so the reconciler refuses to mutate Keycloak.

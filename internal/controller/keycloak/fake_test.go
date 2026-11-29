@@ -108,6 +108,13 @@ type fakeClient struct {
 	// (userId) of the link created, so a test asserts the link was made and that the
 	// subject-verified prune respects an out-of-band recreated link.
 	federatedLinks map[string]string
+	// passwords records, per userID, the most recent password SetUserPassword
+	// set and whether it was temporary; setPasswordCount counts the calls, so a
+	// test asserts an unchanged Secret is not applied again.
+	passwords        map[string]fakePassword
+	setPasswordCount int
+	// setPasswordErr, when non-nil, is returned by SetUserPassword.
+	setPasswordErr error
 	// lastUpdateFields records, per clientUUID, the most recent ClientFields passed
 	// to UpdateClientFields, so a test asserts PKCE set/removal on update.
 	lastUpdateFields map[string]keycloak.ClientFields
@@ -151,6 +158,7 @@ func newFakeClient(existingGroups ...string) *fakeClient {
 		groupMembers:         map[string]bool{},
 		listUserGroupsErrFor: map[string]error{},
 		federatedLinks:       map[string]string{},
+		passwords:            map[string]fakePassword{},
 		createdClientRoles:   map[string]map[string]bool{},
 		roleMappers:          map[string]bool{},
 		clientSecrets:        map[string]string{},
@@ -592,6 +600,39 @@ func (f *fakeClient) ListFederatedIdentities(ctx context.Context, userID string)
 		}
 	}
 	return out, nil
+}
+
+// fakePassword is a password the fake recorded for a user.
+type fakePassword struct {
+	value     string
+	temporary bool
+}
+
+func (f *fakeClient) SetUserPassword(ctx context.Context, userID, password string, temporary bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("SetPassword:" + userID)
+	f.setPasswordCount++
+	if f.setPasswordErr != nil {
+		return f.setPasswordErr
+	}
+	f.passwords[userID] = fakePassword{value: password, temporary: temporary}
+	return nil
+}
+
+// password returns the password last set for userID and whether one was set.
+func (f *fakeClient) password(userID string) (fakePassword, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.passwords[userID]
+	return p, ok
+}
+
+// setPasswordCalls returns how many times SetUserPassword was called.
+func (f *fakeClient) setPasswordCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.setPasswordCount
 }
 
 // setFederatedSubject seeds/overrides the upstream subject of a link, simulating

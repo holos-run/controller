@@ -68,6 +68,7 @@ const (
 	opCreateFederatedID   = "create_federated_identity"
 	opDeleteFederatedID   = "delete_federated_identity"
 	opListFederatedIDs    = "list_federated_identities"
+	opSetUserPassword     = "set_user_password"
 
 	// Client reconciler operations.
 	opCreateClient           = "create_client"
