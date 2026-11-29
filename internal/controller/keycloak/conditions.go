@@ -105,6 +105,9 @@ const (
 	// ReasonPasswordRejected marks a User False because Keycloak refused the
 	// password from its passwordSecretRef.
 	ReasonPasswordRejected = keycloakv1alpha1.ReasonPasswordRejected
+	// ReasonNamesRejected marks a User False because Keycloak refused its
+	// firstName or lastName.
+	ReasonNamesRejected = keycloakv1alpha1.ReasonNamesRejected
 	// ReasonInstanceMismatch marks a condition False because a membership CR's
 	// instanceRef does not match its target group's instanceRef after defaulting.
 	ReasonInstanceMismatch = keycloakv1alpha1.ReasonInstanceMismatch
