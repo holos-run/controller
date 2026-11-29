@@ -450,21 +450,37 @@ func (c *Client) GetClientRole(ctx context.Context, clientUUID, roleName string)
 // POST /admin/realms/{realm}/clients/{clientUUID}/roles. Keycloak returns 201
 // with no parseable id here (the role is addressed by name), so this returns no
 // id. An already-existing role is surfaced as an *APIError reporting IsConflict;
-// use CreateClientRoleIfNotExists to treat that as success.
+// use EnsureClientRole for the idempotent read-or-create.
 func (c *Client) CreateClientRole(ctx context.Context, clientUUID string, role ClientRole) error {
 	path := c.adminPath("/clients/" + url.PathEscape(clientUUID) + "/roles")
 	_, err := c.doCreate(ctx, path, role)
 	return err
 }
 
-// CreateClientRoleIfNotExists creates the client role and returns nil when it
-// already exists, so the call is idempotent across reconciler re-runs.
-func (c *Client) CreateClientRoleIfNotExists(ctx context.Context, clientUUID string, role ClientRole) error {
-	err := c.CreateClientRole(ctx, clientUUID, role)
-	if IsConflict(err) {
-		return nil
+// EnsureClientRole returns the named client role, creating it first when it does
+// not exist, so the call is idempotent across reconciler re-runs. The returned
+// representation carries the role's ID, ready to assign to a group.
+//
+// It reads before it writes. Keycloak authorizes a client-role POST before it
+// detects a duplicate, and refuses the POST with 403 on an internal client such
+// as realm-management for every admin role, even when the role already exists;
+// the GET of the same role is allowed. Reading first lets an existing role on
+// such a client resolve without the forbidden POST. A role that is missing is
+// created; a 409 from a concurrent creator is treated as success and the role is
+// read back. Any other error, including a 403 on the read or the create, is
+// returned.
+func (c *Client) EnsureClientRole(ctx context.Context, clientUUID string, role ClientRole) (*ClientRole, error) {
+	existing, err := c.GetClientRole(ctx, clientUUID, role.Name)
+	if err == nil {
+		return existing, nil
 	}
-	return err
+	if !IsNotFound(err) {
+		return nil, err
+	}
+	if err := c.CreateClientRole(ctx, clientUUID, role); err != nil && !IsConflict(err) {
+		return nil, err
+	}
+	return c.GetClientRole(ctx, clientUUID, role.Name)
 }
 
 // AssignClientRoleToGroup grants the client role to the group via

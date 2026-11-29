@@ -64,9 +64,9 @@ type ClientClient interface {
 	// same clientId between verification and deletion is never deleted.
 	DeleteClient(ctx context.Context, clientUUID string) error
 
-	// CreateClientRoleIfNotExists creates a client role on the client, treating an
-	// already-existing role as success (idempotent).
-	CreateClientRoleIfNotExists(ctx context.Context, clientUUID string, role keycloak.ClientRole) error
+	// EnsureClientRole returns the client role, creating it first when it is
+	// missing (idempotent).
+	EnsureClientRole(ctx context.Context, clientUUID string, role keycloak.ClientRole) (*keycloak.ClientRole, error)
 	// EnsureClientRoleMapper idempotently ensures the oidc-usermodel-client-role-mapper
 	// named name emits clientID's client roles into the claimName claim, correcting
 	// a drifted same-named mapper.
@@ -388,7 +388,7 @@ func sameStringSet(a, b []string) bool {
 // the project client exposes.
 func (r *ClientReconciler) ensureClientRoles(ctx context.Context, kc ClientClient, kclient *keycloakv1alpha1.Client, clientUUID string) error {
 	for _, ref := range kclient.Spec.ClientRoles {
-		err := kc.CreateClientRoleIfNotExists(ctx, clientUUID, keycloak.ClientRole{Name: ref.Role})
+		_, err := kc.EnsureClientRole(ctx, clientUUID, keycloak.ClientRole{Name: ref.Role})
 		recordKeycloakAPI(opCreateClientRole, err)
 		if err != nil {
 			return fmt.Errorf("ensuring client role %q on Keycloak client %q: %w", ref.Role, kclient.Spec.ClientID, err)

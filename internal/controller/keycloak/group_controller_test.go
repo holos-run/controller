@@ -1327,6 +1327,71 @@ func TestGroupInstanceNotReady(t *testing.T) {
 	}
 }
 
+// TestGroupConfersExistingRoleOnInternalClient covers issue #9: a direct
+// clientId target on realm-management, an internal client on which Keycloak
+// refuses a role create with 403 for every admin role, even when the role exists.
+// The role already exists, so the read-first ensure resolves it without a create
+// and the Group becomes Ready; the ensure's read serves the assignment, so no
+// second GetClientRole is made.
+func TestGroupConfersExistingRoleOnInternalClient(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make controller-test")
+	}
+	ctx := context.Background()
+	const ns = "kc-group-internal-client"
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+
+	const (
+		path     = "platform/client-admins"
+		clientID = "realm-management"
+		roleName = "manage-clients"
+	)
+	group := &keycloakv1alpha1.Group{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "client-admins"},
+		Spec: keycloakv1alpha1.GroupSpec{
+			Path:        path,
+			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
+			ClientRoles: []keycloakv1alpha1.ClientRoleReference{
+				{ClientID: clientID, Role: roleName},
+			},
+		},
+	}
+	if err := shared.k8sClient.Create(ctx, group); err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+
+	fake := newFakeClient()
+	fake.seedClient(clientID, "rm-uuid")
+	fake.seedClientRole("rm-uuid", roleName, "role-manage-clients")
+	fake.forbidRoleCreate["rm-uuid"] = true
+	r, _ := newGroupReconciler(fake, ns)
+
+	key := client.ObjectKeyFromObject(group)
+	if _, err := reconcileGroup(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (finalizer): %v", err)
+	}
+	if _, err := reconcileGroup(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (provision): %v", err)
+	}
+
+	got := getGroup(t, ctx, key)
+	status, reason, ok := conditionStatus(got.Status.Conditions, ConditionReady)
+	if !ok || status != metav1.ConditionTrue {
+		t.Errorf("Ready = (%v, %v, %v), want True", status, reason, ok)
+	}
+	if fake.callsContain("CreateClientRole:rm-uuid/" + roleName) {
+		t.Errorf("reconciler tried to create the existing role on an internal client; calls = %v", fake.calls)
+	}
+	if fake.callsContain("GetRole:rm-uuid/" + roleName) {
+		t.Errorf("reconciler read the role again after the ensure; calls = %v", fake.calls)
+	}
+	if !fake.roleAssigned("grp-1", "rm-uuid", roleName) {
+		t.Errorf("role %q was not conferred on client %q; calls = %v", roleName, clientID, fake.calls)
+	}
+}
+
 // TestGroupConfersArbitraryRoleByClientID is the transparency/round-trip test:
 // a Group with an arbitrary spec.path plus a
 // clientRoles[] entry naming a client by clientId with an arbitrary role name
