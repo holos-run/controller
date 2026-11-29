@@ -2,6 +2,7 @@ package quay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -14,11 +15,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	quayv1alpha1 "go.holos.run/controller/api/quay/v1alpha1"
+	securityv1alpha1 "go.holos.run/controller/api/security/v1alpha1"
 	ctrlshared "go.holos.run/controller/internal/controller/shared"
 	"go.holos.run/controller/internal/quay"
 )
@@ -141,6 +144,19 @@ type OrgClient interface {
 	// DeletePrototypeIfExists deletes the prototype, treating an already-absent
 	// prototype as success (idempotent).
 	DeletePrototypeIfExists(ctx context.Context, org, prototypeID string) error
+	// CreateUserPrototype creates an org default-permission prototype delegating
+	// role to a user, here the spec.robot robot "<org>+<shortname>".
+	CreateUserPrototype(ctx context.Context, org, role, delegateUser string) (*quay.Prototype, error)
+
+	// ListRepositories returns every repository in the org, following Quay's
+	// next_page token, so the robot's role is granted on each.
+	ListRepositories(ctx context.Context, org string) ([]quay.Repository, error)
+	// ListRepositoryUserPermissions returns a repository's user and robot
+	// permissions keyed by name.
+	ListRepositoryUserPermissions(ctx context.Context, ns, repo string) (map[string]quay.RepositoryUserPermission, error)
+	// SetRepositoryUserPermission grants a user or robot a role on a repository
+	// (PUT is create-or-update, so it is idempotent).
+	SetRepositoryUserPermission(ctx context.Context, ns, repo, user, role string) error
 }
 
 // ClientFactory builds an OrgClient from a resolved Quay credential and the
@@ -179,8 +195,8 @@ type OrganizationReconciler struct {
 	// Client is the manager's cached client for the Organization CR and status.
 	client.Client
 	// APIReader is the manager's non-caching reader, used to Get the credential
-	// Secret without a cluster-wide Secret cache (the controller holds only get
-	// on Secrets, never list/watch).
+	// Secret and the robot Secret without a cluster-wide cache of Secret data.
+	// (The Secret watch is metadata-only.)
 	APIReader client.Reader
 	// Recorder emits Kubernetes Events for created/adopted/failed/deleted
 	// transitions.
@@ -196,7 +212,8 @@ type OrganizationReconciler struct {
 // +kubebuilder:rbac:groups=quay.holos.run,resources=organizations,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=quay.holos.run,resources=organizations/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=quay.holos.run,resources=organizations/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=security.holos.run,resources=referencegrants,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 // Reconcile drives an Organization toward its desired state. Loop shape:
@@ -264,6 +281,7 @@ func (r *OrganizationReconciler) reconcileNormal(ctx context.Context, logger log
 	}
 
 	qc := r.NewClient(cred, org.Spec.CABundle)
+	ctx = withRegistryHost(ctx, cred.url)
 
 	// Claim model. Quay orgs are a single global namespace and the controller
 	// credential carries FEATURE_SUPERUSERS_FULL_ACCESS, so a naive "adopt any
@@ -542,12 +560,64 @@ func (r *OrganizationReconciler) reconcileTeamsThenSucceed(ctx context.Context, 
 		}
 		return r.fail(ctx, org, err, managedChanged || mutation.Mutated)
 	}
+
+	// The robot comes after the org and its teams: it is granted on the org's
+	// repositories and delivered only once the org itself is in hand.
+	robotMutation, err := r.reconcileRobot(ctx, qc, org)
+	mutation = mutation.or(robotMutation)
+	if err != nil {
+		if mutation.Mutated {
+			r.stampMutation(org, mutation.HealedDrift)
+		}
+		return r.robotFailed(ctx, logger, org, err)
+	}
+	if org.Spec.Robot != nil {
+		setCondition(&org.Status.Conditions, quayv1alpha1.ConditionRobotReady, string(metav1.ConditionTrue), quayv1alpha1.ReasonRobotReady,
+			fmt.Sprintf("robot %q holds %s on every repository and its credential is in Secret %s/%s",
+				org.Status.Robot.Name, org.Spec.Robot.Role, org.Spec.Robot.SecretRef.Namespace, org.Spec.Robot.SecretRef.Name), org.Generation)
+	}
 	if mutation.Mutated {
 		r.stampMutation(org, mutation.HealedDrift)
 	}
 	now := metav1.Now()
 	org.Status.LastValidatedTime = &now
 	return r.succeed(ctx, logger, org, reason, message)
+}
+
+// robotFailed records a robot outcome: RobotReady False and Ready False with
+// the robot's reason. A missing grant waits on the ReferenceGrant watch with
+// the dependency backoff as backstop; a conflict waits for a change; any other
+// failure returns the error for backoff. Status is written every time so
+// status.robot stays current; a Warning event is emitted only when the robot
+// condition transitions.
+func (r *OrganizationReconciler) robotFailed(ctx context.Context, logger logr.Logger, org *quayv1alpha1.Organization, err error) (ctrl.Result, error) {
+	reason, message := quayv1alpha1.ReasonRobotError, err.Error()
+	var nr *robotNotReady
+	if errors.As(err, &nr) {
+		reason, message = nr.reason, nr.message
+	} else if !isRobotOutcome(err) {
+		message = "robot: " + message
+	}
+	changed := setCondition(&org.Status.Conditions, quayv1alpha1.ConditionRobotReady, string(metav1.ConditionFalse), reason, message, org.Generation)
+	markNotReady(&org.Status.Conditions, reason, message, org.Generation)
+	if changed {
+		r.Recorder.Event(org, corev1.EventTypeWarning, reason, message)
+		logger.Info("Organization robot not ready", "name", org.Spec.Name, "reason", reason)
+	}
+	if statusErr := r.updateStatus(ctx, org); statusErr != nil {
+		if nr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		log.FromContext(ctx).Error(statusErr, "updating status after robot error")
+	}
+	switch {
+	case nr != nil && nr.dependency:
+		return ctrl.Result{RequeueAfter: requeueDependency}, nil
+	case nr != nil:
+		return ctrl.Result{RequeueAfter: quayExternalResourceResync}, nil
+	default:
+		return ctrl.Result{}, err
+	}
 }
 
 // equalStrings reports whether two string slices are element-wise equal. Both
@@ -641,6 +711,13 @@ func (r *OrganizationReconciler) reconcileDelete(ctx context.Context, org *quayv
 		return ctrl.Result{}, nil
 	}
 
+	// The robot Secret goes first and needs no Quay call, so a delivered
+	// credential is withdrawn even while Quay is unreachable.
+	if err := r.cleanupRobotSecretsOnDelete(ctx, org); err != nil {
+		r.Recorder.Event(org, corev1.EventTypeWarning, quayv1alpha1.ReasonRobotError, err.Error())
+		return ctrl.Result{}, err
+	}
+
 	cred, err := resolveCredential(ctx, r.APIReader, r.Namespace, org.Spec.CredentialsSecretRef)
 	if err != nil {
 		// Without the credential the Quay org cannot be deleted or have its
@@ -660,6 +737,13 @@ func (r *OrganizationReconciler) reconcileDelete(ctx context.Context, org *quayv
 
 	qc := r.NewClient(cred, org.Spec.CABundle)
 	policy := org.Spec.DeletionPolicy
+
+	// The spec.robot robot is deleted under every policy, before the org is
+	// deleted or released: it is a push credential this resource declared.
+	if err := r.cleanupRobotsOnDelete(ctx, qc, org); err != nil {
+		r.Recorder.Event(org, corev1.EventTypeWarning, quayv1alpha1.ReasonRobotError, err.Error())
+		return ctrl.Result{}, err
+	}
 
 	if policy == quayv1alpha1.DeletionPolicyOrphan {
 		return r.orphanOrganization(ctx, qc, org)
@@ -882,5 +966,15 @@ func (r *OrganizationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&quayv1alpha1.Organization{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// A ReferenceGrant added or withdrawn re-checks the Organizations whose
+		// robot Secret lives in its namespace, so a withdrawn grant deletes the
+		// Secret promptly.
+		Watches(&securityv1alpha1.ReferenceGrant{},
+			handler.EnqueueRequestsFromMapFunc(r.organizationsForReferenceGrant)).
+		// A robot Secret deleted or changed re-checks its Organization. The
+		// watch is metadata-only, so the controller caches no Secret data; the
+		// reconcile reads the one Secret it needs through APIReader.
+		WatchesMetadata(&corev1.Secret{},
+			handler.EnqueueRequestsFromMapFunc(r.organizationsForRobotSecret)).
 		Complete(r)
 }

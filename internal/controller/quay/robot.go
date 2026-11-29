@@ -1,0 +1,652 @@
+package quay
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	quayv1alpha1 "go.holos.run/controller/api/quay/v1alpha1"
+	securityv1alpha1 "go.holos.run/controller/api/security/v1alpha1"
+	"go.holos.run/controller/internal/quay"
+	"go.holos.run/controller/internal/referencegrant"
+)
+
+// robotOwnerAnnotation marks a robot Secret with the Organization it was
+// written for, as "<namespace>/<name>/<uid>". Owner references cannot cross
+// namespaces, so this annotation is the ownership record: the controller
+// updates or deletes a Secret only when the annotation carries exactly this
+// Organization's value, UID included, so a Secret it did not write, or one a
+// previous Organization of the same name wrote, is never overwritten.
+const robotOwnerAnnotation = "quay.holos.run/robot-owner"
+
+// robotSecretLabel labels every robot Secret so an operator can find them. It
+// is informational: ownership is decided by robotOwnerAnnotation alone.
+const robotSecretLabel = "quay.holos.run/robot-secret"
+
+// Keys of the robot Secret besides .dockerconfigjson, for a consumer that
+// wants the parts without parsing the Docker config.
+const (
+	robotSecretKeyRegistry = "registry"
+	robotSecretKeyUsername = "username"
+	robotSecretKeyToken    = "token"
+)
+
+// robotMarkerPrefix starts the description of every spec.robot robot the
+// controller creates; the full marker appends the Organization's UID, so a
+// robot created for another Organization, or by hand, is never claimed.
+const robotMarkerPrefix = "managed by holos-controller robot "
+
+func robotMarker(org *quayv1alpha1.Organization) string {
+	return robotMarkerPrefix + ownerToken(org)
+}
+
+func robotOwnerValue(org *quayv1alpha1.Organization) string {
+	return org.Namespace + "/" + org.Name + "/" + string(org.UID)
+}
+
+// robotUsername is the Quay username of a robot: "<org>+<shortname>".
+func robotUsername(orgName, shortname string) string {
+	return orgName + "+" + shortname
+}
+
+// robotShortname returns the short name from a "<org>+<shortname>" username.
+func robotShortname(username string) string {
+	if _, short, ok := strings.Cut(username, "+"); ok {
+		return short
+	}
+	return username
+}
+
+// registryHostKey carries the registry host, derived from the Quay API URL in
+// the resolved credential, from reconcileNormal down to the robot reconcile.
+type registryHostKey struct{}
+
+func withRegistryHost(ctx context.Context, apiURL string) context.Context {
+	host := apiURL
+	if u, err := url.Parse(apiURL); err == nil && u.Host != "" {
+		host = u.Host
+	}
+	return context.WithValue(ctx, registryHostKey{}, host)
+}
+
+func registryHostFrom(ctx context.Context) string {
+	host, _ := ctx.Value(registryHostKey{}).(string)
+	return host
+}
+
+// robotNotReady is a robot outcome that leaves RobotReady (and Ready) False
+// without being a retryable error: a missing grant, or a conflict.
+type robotNotReady struct {
+	reason  string
+	message string
+	// dependency is true for a missing grant: the reconcile waits on the
+	// ReferenceGrant watch with requeueDependency as the backstop.
+	dependency bool
+}
+
+func (e *robotNotReady) Error() string { return e.message }
+
+// robotError wraps a retryable failure of the robot reconcile.
+type robotError struct{ err error }
+
+func (e *robotError) Error() string { return e.err.Error() }
+func (e *robotError) Unwrap() error { return e.err }
+
+func robotErrorf(format string, args ...any) error {
+	return &robotError{err: fmt.Errorf(format, args...)}
+}
+
+func isRobotOutcome(err error) bool {
+	var nr *robotNotReady
+	var re *robotError
+	return errors.As(err, &nr) || errors.As(err, &re)
+}
+
+// reconcileRobot drives spec.robot: it cleans up a robot or Secret delivered
+// for an earlier spec, checks the ReferenceGrant and the target Secret's
+// ownership, ensures the robot exists, grants its role on every repository and
+// in a default permission, and writes its credential to the Secret. It
+// returns the Quay mutations it made; a *robotNotReady error is a non-Ready
+// outcome and a *robotError is a retryable failure.
+func (r *OrganizationReconciler) reconcileRobot(ctx context.Context, qc OrgClient, org *quayv1alpha1.Organization) (quayMutation, error) {
+	mutation := quayMutation{}
+	desired := org.Spec.Robot
+
+	// Clean up what an earlier spec delivered and this one no longer names.
+	if prev := org.Status.Robot; prev != nil {
+		var wantName string
+		var wantRef quayv1alpha1.RobotSecretReference
+		if desired != nil {
+			wantName = robotUsername(org.Spec.Name, desired.Name)
+			wantRef = desired.SecretRef
+		}
+		if desired == nil || prev.SecretRef != wantRef {
+			if err := r.deleteRobotSecret(ctx, org, prev.SecretRef); err != nil {
+				return mutation, &robotError{err: err}
+			}
+		}
+		if desired == nil || prev.Name != wantName {
+			m, err := r.deleteRobot(ctx, qc, org, prev.Name)
+			mutation = mutation.or(m)
+			if err != nil {
+				return mutation, &robotError{err: err}
+			}
+		}
+		org.Status.Robot = nil
+	}
+	if desired == nil {
+		meta.RemoveStatusCondition(&org.Status.Conditions, quayv1alpha1.ConditionRobotReady)
+		return mutation, nil
+	}
+
+	username := robotUsername(org.Spec.Name, desired.Name)
+	ref := desired.SecretRef
+	// Record the robot before any Quay work, so a later failure still leaves
+	// the record a removal of spec.robot (or the finalizer) cleans up from.
+	org.Status.Robot = &quayv1alpha1.RobotStatus{Name: username, SecretRef: ref}
+
+	// The grant authorizes the write. Without it, nothing is delivered and a
+	// Secret delivered earlier is withdrawn.
+	allowed, err := r.robotSecretGranted(ctx, org, ref)
+	if err != nil {
+		return mutation, &robotError{err: err}
+	}
+	if !allowed {
+		if err := r.deleteRobotSecret(ctx, org, ref); err != nil {
+			return mutation, &robotError{err: err}
+		}
+		return mutation, &robotNotReady{
+			reason:     quayv1alpha1.ReasonRobotSecretNotGranted,
+			dependency: true,
+			message: fmt.Sprintf("writing robot Secret %s/%s is not authorized: it needs a security.holos.run ReferenceGrant in namespace %s with from {group: %s, kind: Organization, namespace: %s} and to {group: \"\", kind: Secret, name: %s}",
+				ref.Namespace, ref.Name, ref.Namespace, quayv1alpha1.GroupVersion.Group, org.Namespace, ref.Name),
+		}
+	}
+
+	// Refuse a Secret this Organization did not write before making a
+	// credential it could not deliver.
+	existing, err := r.getRobotSecret(ctx, ref)
+	if err != nil {
+		return mutation, &robotError{err: err}
+	}
+	if existing != nil && !robotSecretOwned(existing, org) {
+		return mutation, &robotNotReady{
+			reason:  quayv1alpha1.ReasonRobotSecretConflict,
+			message: fmt.Sprintf("Secret %s/%s exists and was not written for this Organization (annotation %s does not name it); refusing to overwrite it", ref.Namespace, ref.Name, robotOwnerAnnotation),
+		}
+	}
+
+	robot, m, err := r.ensureRobot(ctx, qc, org, desired.Name)
+	mutation = mutation.or(m)
+	if err != nil {
+		return mutation, err
+	}
+
+	m, err = r.ensureRobotRepositoryGrants(ctx, qc, org, username, string(desired.Role))
+	mutation = mutation.or(m)
+	if err != nil {
+		return mutation, &robotError{err: err}
+	}
+
+	m, err = r.ensureRobotPrototype(ctx, qc, org, username, string(desired.Role))
+	mutation = mutation.or(m)
+	if err != nil {
+		return mutation, &robotError{err: err}
+	}
+
+	if err := r.writeRobotSecret(ctx, org, ref, existing, username, robot.Token); err != nil {
+		var nr *robotNotReady
+		if errors.As(err, &nr) {
+			return mutation, err
+		}
+		return mutation, &robotError{err: err}
+	}
+	return mutation, nil
+}
+
+// robotSecretGranted reports whether a ReferenceGrant in the Secret's
+// namespace lets this Organization write the Secret. The grant's to entry must
+// name the Secret: an entry without a name would authorize every Secret in the
+// namespace, and does not count for a credential write.
+func (r *OrganizationReconciler) robotSecretGranted(ctx context.Context, org *quayv1alpha1.Organization, ref quayv1alpha1.RobotSecretReference) (bool, error) {
+	allowed, err := referencegrant.Allowed(ctx, r.Client,
+		referencegrant.FromRef{
+			Group:     quayv1alpha1.GroupVersion.Group,
+			Kind:      "Organization",
+			Namespace: org.Namespace,
+		},
+		referencegrant.ToRef{
+			Group:       corev1.GroupName,
+			Kind:        "Secret",
+			Namespace:   ref.Namespace,
+			Name:        ref.Name,
+			RequireName: true,
+		},
+	)
+	if err != nil {
+		return false, fmt.Errorf("checking ReferenceGrant for robot Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+	}
+	return allowed, nil
+}
+
+// getRobotSecret reads the target Secret through the non-caching reader, so
+// the controller keeps no cache of Secret data. It returns nil when absent.
+func (r *OrganizationReconciler) getRobotSecret(ctx context.Context, ref quayv1alpha1.RobotSecretReference) (*corev1.Secret, error) {
+	secret := &corev1.Secret{}
+	err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, secret)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading robot Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+	}
+	return secret, nil
+}
+
+func robotSecretOwned(secret *corev1.Secret, org *quayv1alpha1.Organization) bool {
+	return secret.Annotations[robotOwnerAnnotation] == robotOwnerValue(org)
+}
+
+// deleteRobotSecret deletes the Secret at ref when, and only when, it carries
+// this Organization's ownership annotation. The delete is conditioned on the
+// UID and resourceVersion read, so a Secret replaced in between is left
+// alone.
+func (r *OrganizationReconciler) deleteRobotSecret(ctx context.Context, org *quayv1alpha1.Organization, ref quayv1alpha1.RobotSecretReference) error {
+	secret, err := r.getRobotSecret(ctx, ref)
+	if err != nil || secret == nil {
+		return err
+	}
+	if !robotSecretOwned(secret, org) {
+		return nil
+	}
+	uid, rv := secret.UID, secret.ResourceVersion
+	err = r.Delete(ctx, secret, client.Preconditions{UID: &uid, ResourceVersion: &rv})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting robot Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+	}
+	return nil
+}
+
+// ensureRobot returns the robot with its token, creating it with this
+// Organization's marker when absent. A robot of that name without the marker
+// is a conflict.
+func (r *OrganizationReconciler) ensureRobot(ctx context.Context, qc OrgClient, org *quayv1alpha1.Organization, shortname string) (*quay.OrganizationRobot, quayMutation, error) {
+	mutation := quayMutation{}
+	robot, err := qc.GetOrganizationRobot(ctx, org.Spec.Name, shortname)
+	recordQuayAPI(opGetOrganizationRobot, ignoreNotFound(err))
+	switch {
+	case quay.IsNotFound(err):
+		createErr := qc.CreateOrganizationRobot(ctx, org.Spec.Name, shortname, robotMarker(org))
+		recordQuayAPI(opCreateOrganizationRobot, ignoreConflict(createErr))
+		if createErr != nil && !quay.IsConflict(createErr) {
+			return nil, mutation, robotErrorf("creating Quay robot %q: %w", robotUsername(org.Spec.Name, shortname), createErr)
+		}
+		if createErr == nil {
+			mutation = quayMutation{Mutated: true, HealedDrift: organizationReady(org)}
+		}
+		robot, err = qc.GetOrganizationRobot(ctx, org.Spec.Name, shortname)
+		recordQuayAPI(opGetOrganizationRobot, err)
+		if err != nil {
+			return nil, mutation, robotErrorf("reading Quay robot %q: %w", robotUsername(org.Spec.Name, shortname), err)
+		}
+	case err != nil:
+		return nil, mutation, robotErrorf("reading Quay robot %q: %w", robotUsername(org.Spec.Name, shortname), err)
+	}
+	if robot.Description != robotMarker(org) {
+		return nil, mutation, &robotNotReady{
+			reason:  quayv1alpha1.ReasonRobotConflict,
+			message: fmt.Sprintf("Quay robot %q exists and was not created for this Organization; refusing to claim it", robotUsername(org.Spec.Name, shortname)),
+		}
+	}
+	if robot.Token == "" {
+		return nil, mutation, robotErrorf("Quay returned no token for robot %q", robotUsername(org.Spec.Name, shortname))
+	}
+	return robot, mutation, nil
+}
+
+// ensureRobotRepositoryGrants grants role to the robot on every repository in
+// the organization, setting it only where the robot's current role differs.
+func (r *OrganizationReconciler) ensureRobotRepositoryGrants(ctx context.Context, qc OrgClient, org *quayv1alpha1.Organization, username, role string) (quayMutation, error) {
+	mutation := quayMutation{}
+	canMarkDrift := organizationReady(org)
+	repos, err := qc.ListRepositories(ctx, org.Spec.Name)
+	recordQuayAPI(opListRepositories, err)
+	if err != nil {
+		return mutation, fmt.Errorf("listing repositories in Quay organization %q: %w", org.Spec.Name, err)
+	}
+	for _, repo := range repos {
+		perms, err := qc.ListRepositoryUserPermissions(ctx, org.Spec.Name, repo.Name)
+		recordQuayAPI(opListRepositoryPermissions, ignoreNotFound(err))
+		if quay.IsNotFound(err) {
+			// Deleted since the list; nothing to grant.
+			continue
+		}
+		if err != nil {
+			return mutation, fmt.Errorf("reading permissions on Quay repository %s/%s: %w", org.Spec.Name, repo.Name, err)
+		}
+		if p, ok := perms[username]; ok && p.Role == role {
+			continue
+		}
+		err = qc.SetRepositoryUserPermission(ctx, org.Spec.Name, repo.Name, username, role)
+		recordQuayAPI(opSetRepositoryPermission, err)
+		if err != nil {
+			return mutation, fmt.Errorf("granting %s on Quay repository %s/%s to robot %q: %w", role, org.Spec.Name, repo.Name, username, err)
+		}
+		mutation = mutation.or(quayMutation{Mutated: true, HealedDrift: canMarkDrift})
+	}
+	return mutation, nil
+}
+
+// robotPrototypes returns the organization prototypes delegating to the robot
+// for every new repository (no activating user).
+func robotPrototypes(protos []quay.Prototype, username string) []quay.Prototype {
+	var out []quay.Prototype
+	for _, p := range protos {
+		if p.Delegate.Kind == quay.PrototypeDelegateUser && p.Delegate.Name == username && p.ActivatingUser == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// ensureRobotPrototype keeps exactly one default permission delegating role
+// to the robot, so repositories created later carry the grant too.
+func (r *OrganizationReconciler) ensureRobotPrototype(ctx context.Context, qc OrgClient, org *quayv1alpha1.Organization, username, role string) (quayMutation, error) {
+	mutation := quayMutation{}
+	canMarkDrift := organizationReady(org)
+	protos, err := qc.ListPrototypes(ctx, org.Spec.Name)
+	recordQuayAPI(opListPrototypes, err)
+	if err != nil {
+		return mutation, fmt.Errorf("listing default permissions in Quay organization %q: %w", org.Spec.Name, err)
+	}
+	mine := robotPrototypes(protos, username)
+	if len(mine) == 0 {
+		_, err := qc.CreateUserPrototype(ctx, org.Spec.Name, role, username)
+		recordQuayAPI(opCreatePrototype, err)
+		if err != nil {
+			return mutation, fmt.Errorf("creating default permission for robot %q in Quay organization %q: %w", username, org.Spec.Name, err)
+		}
+		return quayMutation{Mutated: true, HealedDrift: canMarkDrift}, nil
+	}
+	if mine[0].Role != role {
+		err := qc.UpdatePrototype(ctx, org.Spec.Name, mine[0].ID, role)
+		recordQuayAPI(opUpdatePrototype, err)
+		if err != nil {
+			return mutation, fmt.Errorf("updating default permission for robot %q in Quay organization %q: %w", username, org.Spec.Name, err)
+		}
+		mutation = quayMutation{Mutated: true, HealedDrift: canMarkDrift}
+	}
+	for _, extra := range mine[1:] {
+		err := qc.DeletePrototypeIfExists(ctx, org.Spec.Name, extra.ID)
+		recordQuayAPI(opDeletePrototype, err)
+		if err != nil {
+			return mutation, fmt.Errorf("deleting duplicate default permission for robot %q in Quay organization %q: %w", username, org.Spec.Name, err)
+		}
+		mutation = mutation.or(quayMutation{Mutated: true, HealedDrift: canMarkDrift})
+	}
+	return mutation, nil
+}
+
+// deleteRobot deletes the robot username, and its default permissions, when
+// it carries this Organization's marker. An absent robot or organization is
+// success; a robot without the marker is left alone.
+func (r *OrganizationReconciler) deleteRobot(ctx context.Context, qc OrgClient, org *quayv1alpha1.Organization, username string) (quayMutation, error) {
+	shortname := robotShortname(username)
+	robot, err := qc.GetOrganizationRobot(ctx, org.Spec.Name, shortname)
+	recordQuayAPI(opGetOrganizationRobot, ignoreNotFound(err))
+	if quay.IsNotFound(err) {
+		return quayMutation{}, nil
+	}
+	if err != nil {
+		return quayMutation{}, fmt.Errorf("reading Quay robot %q: %w", username, err)
+	}
+	if robot.Description != robotMarker(org) {
+		return quayMutation{}, nil
+	}
+	mutation := quayMutation{}
+	protos, err := qc.ListPrototypes(ctx, org.Spec.Name)
+	recordQuayAPI(opListPrototypes, ignoreNotFound(err))
+	if err != nil && !quay.IsNotFound(err) {
+		return mutation, fmt.Errorf("listing default permissions in Quay organization %q: %w", org.Spec.Name, err)
+	}
+	for _, p := range robotPrototypes(protos, username) {
+		delErr := qc.DeletePrototypeIfExists(ctx, org.Spec.Name, p.ID)
+		recordQuayAPI(opDeletePrototype, delErr)
+		if delErr != nil {
+			return mutation, fmt.Errorf("deleting default permission for robot %q: %w", username, delErr)
+		}
+		mutation.Mutated = true
+	}
+	delErr := qc.DeleteOrganizationRobotIfExists(ctx, org.Spec.Name, shortname)
+	recordQuayAPI(opDeleteOrganizationRobot, delErr)
+	if delErr != nil {
+		return mutation, fmt.Errorf("deleting Quay robot %q: %w", username, delErr)
+	}
+	mutation.Mutated = true
+	return mutation, nil
+}
+
+// dockerConfigJSON is the kubernetes.io/dockerconfigjson payload.
+type dockerConfigJSON struct {
+	Auths map[string]dockerConfigEntry `json:"auths"`
+}
+
+type dockerConfigEntry struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Auth     string `json:"auth"`
+}
+
+// robotSecretData builds the robot Secret's data for registry, username and
+// token.
+func robotSecretData(registry, username, token string) (map[string][]byte, error) {
+	cfg := dockerConfigJSON{Auths: map[string]dockerConfigEntry{
+		registry: {
+			Username: username,
+			Password: token,
+			Auth:     base64.StdEncoding.EncodeToString([]byte(username + ":" + token)),
+		},
+	}}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("encoding Docker config: %w", err)
+	}
+	return map[string][]byte{
+		corev1.DockerConfigJsonKey: raw,
+		robotSecretKeyRegistry:     []byte(registry),
+		robotSecretKeyUsername:     []byte(username),
+		robotSecretKeyToken:        []byte(token),
+	}, nil
+}
+
+func secretDataEqual(a, b map[string][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if w, ok := b[k]; !ok || !bytes.Equal(v, w) {
+			return false
+		}
+	}
+	return true
+}
+
+// writeRobotSecret creates the Secret, or updates the one this Organization
+// owns when its content differs: a robot created again, or a regenerated
+// token, rewrites it. existing is the Secret as read before the Quay work; an
+// update is conditioned on its resourceVersion, so a Secret changed in between
+// fails the write and the next reconcile re-checks ownership.
+func (r *OrganizationReconciler) writeRobotSecret(ctx context.Context, org *quayv1alpha1.Organization, ref quayv1alpha1.RobotSecretReference, existing *corev1.Secret, username, token string) error {
+	registry := registryHostFrom(ctx)
+	if registry == "" {
+		return fmt.Errorf("no registry host for robot Secret %s/%s", ref.Namespace, ref.Name)
+	}
+	data, err := robotSecretData(registry, username, token)
+	if err != nil {
+		return err
+	}
+	if existing == nil {
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   ref.Namespace,
+				Name:        ref.Name,
+				Labels:      map[string]string{robotSecretLabel: "true"},
+				Annotations: map[string]string{robotOwnerAnnotation: robotOwnerValue(org)},
+			},
+			Type: corev1.SecretTypeDockerConfigJson,
+			Data: data,
+		}
+		if err := r.Create(ctx, secret); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				return fmt.Errorf("robot Secret %s/%s appeared while it was being created; retrying", ref.Namespace, ref.Name)
+			}
+			return fmt.Errorf("creating robot Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+		}
+		log.FromContext(ctx).Info("created robot Secret", "secret", ref.Namespace+"/"+ref.Name, "robot", username)
+		return nil
+	}
+	if !robotSecretOwned(existing, org) {
+		return &robotNotReady{
+			reason:  quayv1alpha1.ReasonRobotSecretConflict,
+			message: fmt.Sprintf("Secret %s/%s exists and was not written for this Organization; refusing to overwrite it", ref.Namespace, ref.Name),
+		}
+	}
+	if existing.Type != corev1.SecretTypeDockerConfigJson {
+		// A Secret's type is immutable: replace it, conditioned on the object
+		// read, then let the next reconcile create it afresh.
+		uid, rv := existing.UID, existing.ResourceVersion
+		if err := r.Delete(ctx, existing, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("replacing robot Secret %s/%s of type %s: %w", ref.Namespace, ref.Name, existing.Type, err)
+		}
+		return fmt.Errorf("robot Secret %s/%s had type %s; deleted it to recreate it as %s", ref.Namespace, ref.Name, existing.Type, corev1.SecretTypeDockerConfigJson)
+	}
+	if secretDataEqual(existing.Data, data) && existing.Labels[robotSecretLabel] == "true" {
+		return nil
+	}
+	updated := existing.DeepCopy()
+	updated.Data = data
+	updated.StringData = nil
+	if updated.Labels == nil {
+		updated.Labels = map[string]string{}
+	}
+	updated.Labels[robotSecretLabel] = "true"
+	if err := r.Update(ctx, updated); err != nil {
+		return fmt.Errorf("updating robot Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+	}
+	log.FromContext(ctx).Info("updated robot Secret", "secret", ref.Namespace+"/"+ref.Name, "robot", username)
+	return nil
+}
+
+// cleanupRobotSecretsOnDelete runs first in the finalizer, before any Quay
+// call: it deletes the robot Secrets this Organization owns, recorded in status
+// and named in spec, so a credential never outlives its Organization even while
+// Quay is unreachable.
+func (r *OrganizationReconciler) cleanupRobotSecretsOnDelete(ctx context.Context, org *quayv1alpha1.Organization) error {
+	for _, ref := range robotSecretRefs(org) {
+		if err := r.deleteRobotSecret(ctx, org, ref); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cleanupRobotsOnDelete runs in the finalizer once the Quay client is built:
+// it deletes the robots, and their default permissions, that carry this
+// Organization's marker, whatever the deletion policy, since a push credential
+// must not outlive the resource that declared it.
+func (r *OrganizationReconciler) cleanupRobotsOnDelete(ctx context.Context, qc OrgClient, org *quayv1alpha1.Organization) error {
+	for _, username := range robotUsernames(org) {
+		if _, err := r.deleteRobot(ctx, qc, org, username); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func robotSecretRefs(org *quayv1alpha1.Organization) []quayv1alpha1.RobotSecretReference {
+	var refs []quayv1alpha1.RobotSecretReference
+	if org.Status.Robot != nil {
+		refs = append(refs, org.Status.Robot.SecretRef)
+	}
+	if org.Spec.Robot != nil && (len(refs) == 0 || refs[0] != org.Spec.Robot.SecretRef) {
+		refs = append(refs, org.Spec.Robot.SecretRef)
+	}
+	return refs
+}
+
+func robotUsernames(org *quayv1alpha1.Organization) []string {
+	var names []string
+	if org.Status.Robot != nil {
+		names = append(names, org.Status.Robot.Name)
+	}
+	if org.Spec.Robot != nil {
+		name := robotUsername(org.Spec.Name, org.Spec.Robot.Name)
+		if len(names) == 0 || names[0] != name {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// organizationsForRobotSecret maps a Secret event to the Organizations whose
+// spec.robot or status.robot names that Secret, and to the Organization its
+// ownership annotation names, so a deleted or changed robot Secret is
+// re-checked promptly.
+func (r *OrganizationReconciler) organizationsForRobotSecret(ctx context.Context, obj client.Object) []ctrlreconcile.Request {
+	return r.organizationsForRobotTarget(ctx, obj.GetNamespace(), obj.GetName(), obj.GetAnnotations()[robotOwnerAnnotation])
+}
+
+// organizationsForReferenceGrant maps a ReferenceGrant event to the
+// Organizations whose robot Secret lives in the grant's namespace, so a grant
+// added or withdrawn takes effect promptly.
+func (r *OrganizationReconciler) organizationsForReferenceGrant(ctx context.Context, obj client.Object) []ctrlreconcile.Request {
+	if _, ok := obj.(*securityv1alpha1.ReferenceGrant); !ok {
+		return nil
+	}
+	return r.organizationsForRobotTarget(ctx, obj.GetNamespace(), "", "")
+}
+
+// organizationsForRobotTarget lists the Organizations whose robot Secret is in
+// namespace (and, when name is set, has that name), plus the Organization
+// named by an ownership annotation value.
+func (r *OrganizationReconciler) organizationsForRobotTarget(ctx context.Context, namespace, name, owner string) []ctrlreconcile.Request {
+	seen := map[types.NamespacedName]bool{}
+	var requests []ctrlreconcile.Request
+	add := func(key types.NamespacedName) {
+		if !seen[key] {
+			seen[key] = true
+			requests = append(requests, ctrlreconcile.Request{NamespacedName: key})
+		}
+	}
+	if parts := strings.Split(owner, "/"); len(parts) == 3 && parts[0] != "" && parts[1] != "" {
+		add(types.NamespacedName{Namespace: parts[0], Name: parts[1]})
+	}
+	var orgs quayv1alpha1.OrganizationList
+	if err := r.List(ctx, &orgs); err != nil {
+		log.FromContext(ctx).Error(err, "listing Organizations to map a robot Secret or ReferenceGrant change")
+		return requests
+	}
+	for i := range orgs.Items {
+		org := &orgs.Items[i]
+		for _, ref := range robotSecretRefs(org) {
+			if ref.Namespace == namespace && (name == "" || ref.Name == name) {
+				add(client.ObjectKeyFromObject(org))
+			}
+		}
+	}
+	return requests
+}

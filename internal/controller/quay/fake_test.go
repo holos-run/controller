@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 
 	"go.holos.run/controller/internal/quay"
@@ -78,6 +79,19 @@ type fakeOrgClient struct {
 	// robotGetErr, when non-nil, is returned by GetOrganizationRobot.
 	robotGetErr error
 
+	// robots records spec.robot robots keyed by "<org>+<shortname>"; the
+	// ownership-marker robot stays in markers. Each robot's token is a
+	// placeholder the fake assigns on create or regenerate.
+	robots map[string]quay.OrganizationRobot
+	// nextRobotToken is the source of synthetic placeholder tokens.
+	nextRobotToken int
+	// repos records each org's repositories by name, in creation order.
+	repos map[string][]string
+	// repoPerms records user permissions keyed by "<org>/<repo>" then user.
+	repoPerms map[string]map[string]string
+	// listReposErr, when non-nil, is returned by ListRepositories.
+	listReposErr error
+
 	// Recorded calls, in order, e.g. "Get:acme", "Create:acme", "Delete:acme".
 	calls []string
 
@@ -96,6 +110,9 @@ func newFakeOrgClient(existing ...string) *fakeOrgClient {
 		teams:      map[string]quay.Team{},
 		teamSync:   map[string]string{},
 		prototypes: map[string][]quay.Prototype{},
+		robots:     map[string]quay.OrganizationRobot{},
+		repos:      map[string][]string{},
+		repoPerms:  map[string]map[string]string{},
 	}
 	for _, name := range existing {
 		f.existing[name] = true
@@ -182,12 +199,25 @@ func (f *fakeOrgClient) DeleteOrganizationIfExists(ctx context.Context, name str
 	delete(f.existing, name)
 	delete(f.emails, name)
 	delete(f.markers, name)
+	for robot := range f.robots {
+		if strings.HasPrefix(robot, name+"+") {
+			delete(f.robots, robot)
+		}
+	}
 	return nil
 }
 
 func (f *fakeOrgClient) GetOrganizationRobot(ctx context.Context, org, shortname string) (*quay.OrganizationRobot, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if shortname != ownerRobotShortname {
+		f.record("GetPushRobot:" + org + "+" + shortname)
+		r, ok := f.robots[org+"+"+shortname]
+		if !ok {
+			return nil, notFoundError(org + "+" + shortname)
+		}
+		return &r, nil
+	}
 	f.record("GetRobot:" + org)
 	if f.robotGetErr != nil {
 		return nil, f.robotGetErr
@@ -202,6 +232,16 @@ func (f *fakeOrgClient) GetOrganizationRobot(ctx context.Context, org, shortname
 func (f *fakeOrgClient) CreateOrganizationRobot(ctx context.Context, org, shortname, description string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if shortname != ownerRobotShortname {
+		f.record("CreatePushRobot:" + org + "+" + shortname)
+		name := org + "+" + shortname
+		if _, ok := f.robots[name]; ok {
+			return conflictError(name)
+		}
+		f.nextRobotToken++
+		f.robots[name] = quay.OrganizationRobot{Name: name, Description: description, Token: fmt.Sprintf("placeholder-token-%d", f.nextRobotToken)}
+		return nil
+	}
 	f.record("CreateRobot:" + org + ":" + description)
 	if len(f.robotCreateErrs) > 0 {
 		err := f.robotCreateErrs[0]
@@ -225,9 +265,135 @@ func (f *fakeOrgClient) CreateOrganizationRobot(ctx context.Context, org, shortn
 func (f *fakeOrgClient) DeleteOrganizationRobotIfExists(ctx context.Context, org, shortname string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if shortname != ownerRobotShortname {
+		f.record("DeletePushRobot:" + org + "+" + shortname)
+		name := org + "+" + shortname
+		delete(f.robots, name)
+		// Quay drops a deleted user's repository permissions with it.
+		for _, perms := range f.repoPerms {
+			delete(perms, name)
+		}
+		return nil
+	}
 	f.record("DeleteRobot:" + org)
 	delete(f.markers, org)
 	return nil
+}
+
+// seedRobot pre-populates a spec.robot-style robot with description and token.
+func (f *fakeOrgClient) seedRobot(org, shortname, description, token string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := org + "+" + shortname
+	f.robots[name] = quay.OrganizationRobot{Name: name, Description: description, Token: token}
+}
+
+// regenerateRobotToken simulates an out-of-band token regeneration.
+func (f *fakeOrgClient) regenerateRobotToken(org, shortname string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := org + "+" + shortname
+	r := f.robots[name]
+	f.nextRobotToken++
+	r.Token = fmt.Sprintf("placeholder-token-%d", f.nextRobotToken)
+	f.robots[name] = r
+	return r.Token
+}
+
+// deleteRobotOutOfBand removes a robot as an operator would in the Quay UI.
+func (f *fakeOrgClient) deleteRobotOutOfBand(org, shortname string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.robots, org+"+"+shortname)
+}
+
+// robot returns a spec.robot robot and whether it exists.
+func (f *fakeOrgClient) robot(org, shortname string) (quay.OrganizationRobot, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.robots[org+"+"+shortname]
+	return r, ok
+}
+
+// seedRepo adds a repository to the fake org.
+func (f *fakeOrgClient) seedRepo(org, repo string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.repos[org] = append(f.repos[org], repo)
+}
+
+// repoPermission returns user's role on org/repo, or "".
+func (f *fakeOrgClient) repoPermission(org, repo, user string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.repoPerms[org+"/"+repo][user]
+}
+
+// userPrototype returns the prototype delegating to user, and whether one exists.
+func (f *fakeOrgClient) userPrototypes(org, user string) []quay.Prototype {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []quay.Prototype
+	for _, p := range f.prototypes[org] {
+		if p.Delegate.Kind == quay.PrototypeDelegateUser && p.Delegate.Name == user {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (f *fakeOrgClient) ListRepositories(ctx context.Context, org string) ([]quay.Repository, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("ListRepositories:" + org)
+	if f.listReposErr != nil {
+		return nil, f.listReposErr
+	}
+	var out []quay.Repository
+	for _, name := range f.repos[org] {
+		out = append(out, quay.Repository{Namespace: org, Name: name})
+	}
+	return out, nil
+}
+
+func (f *fakeOrgClient) ListRepositoryUserPermissions(ctx context.Context, ns, repo string) (map[string]quay.RepositoryUserPermission, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("ListRepoPerms:" + ns + "/" + repo)
+	out := map[string]quay.RepositoryUserPermission{}
+	for user, role := range f.repoPerms[ns+"/"+repo] {
+		out[user] = quay.RepositoryUserPermission{Name: user, Role: role}
+	}
+	return out, nil
+}
+
+func (f *fakeOrgClient) SetRepositoryUserPermission(ctx context.Context, ns, repo, user, role string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("SetRepoPerm:" + ns + "/" + repo + ":" + user + ":" + role)
+	key := ns + "/" + repo
+	if f.repoPerms[key] == nil {
+		f.repoPerms[key] = map[string]string{}
+	}
+	f.repoPerms[key][user] = role
+	return nil
+}
+
+func (f *fakeOrgClient) CreateUserPrototype(ctx context.Context, org, role, delegateUser string) (*quay.Prototype, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("CreateUserPrototype:" + org + ":" + delegateUser + ":" + role)
+	if f.createPrototypeErr != nil {
+		return nil, f.createPrototypeErr
+	}
+	f.nextPrototypeID++
+	p := quay.Prototype{
+		ID:       fmt.Sprintf("proto-%d", f.nextPrototypeID),
+		Role:     role,
+		Delegate: quay.PrototypeDelegate{Name: delegateUser, Kind: quay.PrototypeDelegateUser},
+	}
+	f.prototypes[org] = append(f.prototypes[org], p)
+	return &p, nil
 }
 
 // setMarker seeds the ownership-marker robot description for org, so tests can
