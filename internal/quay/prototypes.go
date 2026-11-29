@@ -19,27 +19,35 @@ const (
 	PrototypeRoleAdmin = "admin"
 )
 
-// PrototypeDelegateTeam is the delegate kind for a team. Quay's delegate object
-// accepts kind "team" or "user"; the controller only delegates default
-// permissions to teams.
-const PrototypeDelegateTeam = "team"
+// Prototype delegate kinds. Quay's delegate object accepts kind "team" or
+// "user"; a robot account is a user, named "<org>+<shortname>".
+const (
+	// PrototypeDelegateTeam is the delegate kind for a team.
+	PrototypeDelegateTeam = "team"
+	// PrototypeDelegateUser is the delegate kind for a user or a robot.
+	PrototypeDelegateUser = "user"
+)
 
 // Prototype is an organization default-permission prototype: a rule granting a
-// delegate (here, always a team) a role on every repository subsequently created
-// in the org. Only the fields the reconciler reads are decoded.
+// delegate (a team, or a user such as a robot) a role on every repository
+// subsequently created in the org. Only the fields the reconciler reads are
+// decoded.
 type Prototype struct {
 	// ID is Quay's prototype identifier (a UUID), needed to update or delete it.
 	ID string `json:"id"`
 	// Role is the granted repository role: read, write, or admin.
 	Role string `json:"role"`
-	// Delegate is the principal the role is granted to — for this controller,
-	// the team the default permission delegates to.
+	// Delegate is the principal the role is granted to: a team, or a user such
+	// as a robot.
 	Delegate PrototypeDelegate `json:"delegate"`
+	// ActivatingUser, when set, limits the prototype to repositories that user
+	// creates. The controller's prototypes leave it unset so they apply to every
+	// new repository.
+	ActivatingUser *PrototypeDelegate `json:"activating_user,omitempty"`
 }
 
 // PrototypeDelegate is the principal a prototype grants its role to. The
-// controller always delegates to a team (Kind == "team"), so Name is the team
-// name and the reconciler finds the prototype delegating to a given team by
+// reconciler finds the prototype delegating to a given team or robot by
 // matching Kind/Name.
 type PrototypeDelegate struct {
 	// Name is the delegate team (or user) name.
@@ -96,9 +104,22 @@ func (c *Client) ListPrototypes(ctx context.Context, org string) ([]Prototype, e
 // returns the created Prototype, including the id Quay assigns (needed for later
 // update/delete).
 func (c *Client) CreatePrototype(ctx context.Context, org, role, delegateTeam string) (*Prototype, error) {
+	return c.createPrototype(ctx, org, role, PrototypeDelegate{Name: delegateTeam, Kind: PrototypeDelegateTeam})
+}
+
+// CreateUserPrototype creates a default-permission prototype granting role
+// (read, write, or admin) to the user delegateUser, which may be a robot named
+// "<org>+<shortname>", via POST /api/v1/organization/{orgname}/prototypes with
+// body {"role": "<role>", "delegate": {"kind": "user", "name": "<delegateUser>"}}.
+// It returns the created Prototype with the id Quay assigns.
+func (c *Client) CreateUserPrototype(ctx context.Context, org, role, delegateUser string) (*Prototype, error) {
+	return c.createPrototype(ctx, org, role, PrototypeDelegate{Name: delegateUser, Kind: PrototypeDelegateUser})
+}
+
+func (c *Client) createPrototype(ctx context.Context, org, role string, delegate PrototypeDelegate) (*Prototype, error) {
 	req := createPrototypeRequest{
 		Role:     role,
-		Delegate: PrototypeDelegate{Name: delegateTeam, Kind: PrototypeDelegateTeam},
+		Delegate: delegate,
 	}
 	out := &Prototype{}
 	if err := c.doJSON(ctx, http.MethodPost, prototypesPath(org), req, out); err != nil {

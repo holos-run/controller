@@ -129,3 +129,38 @@ func TestPrototypePathEscaping(t *testing.T) {
 		t.Errorf("escaped path = %q, want spaces percent-encoded", h.gotEscaped)
 	}
 }
+
+func TestCreateUserPrototypeDelegatesToRobot(t *testing.T) {
+	h := &recordingHandler{
+		t: t, wantMethod: http.MethodPost, wantPath: "/api/v1/organization/acme/prototypes",
+		respBody: `{"id":"p9","role":"write","delegate":{"name":"acme+pusher","kind":"user","is_robot":true}}`,
+	}
+	c, _ := newTestClient(t, h)
+	p, err := c.CreateUserPrototype(t.Context(), "acme", PrototypeRoleWrite, "acme+pusher")
+	if err != nil {
+		t.Fatalf("CreateUserPrototype: %v", err)
+	}
+	assertCommonRequest(t, h, true)
+	delegate, _ := h.gotBody["delegate"].(map[string]any)
+	if delegate["kind"] != "user" || delegate["name"] != "acme+pusher" || h.gotBody["role"] != "write" {
+		t.Errorf("body = %v, want role write and delegate {kind:user,name:acme+pusher}", h.gotBody)
+	}
+	if p.ID != "p9" || p.Delegate.Kind != PrototypeDelegateUser || p.ActivatingUser != nil {
+		t.Errorf("decoded prototype = %+v", p)
+	}
+}
+
+func TestListPrototypesDecodesActivatingUser(t *testing.T) {
+	h := &recordingHandler{
+		t: t, wantMethod: http.MethodGet, wantPath: "/api/v1/organization/acme/prototypes",
+		respBody: `{"prototypes":[{"id":"p1","role":"write","delegate":{"name":"acme+pusher","kind":"user"},"activating_user":{"name":"alice","kind":"user"}}]}`,
+	}
+	c, _ := newTestClient(t, h)
+	protos, err := c.ListPrototypes(t.Context(), "acme")
+	if err != nil {
+		t.Fatalf("ListPrototypes: %v", err)
+	}
+	if len(protos) != 1 || protos[0].ActivatingUser == nil || protos[0].ActivatingUser.Name != "alice" {
+		t.Errorf("prototypes = %+v", protos)
+	}
+}

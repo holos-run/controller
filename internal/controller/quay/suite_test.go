@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	quayv1alpha1 "go.holos.run/controller/api/quay/v1alpha1"
+	securityv1alpha1 "go.holos.run/controller/api/security/v1alpha1"
 )
 
 // validTestCABundle generates a real, parseable PEM-encoded x509 certificate so
@@ -97,6 +98,9 @@ func TestMain(m *testing.M) {
 
 	if err := quayv1alpha1.AddToScheme(scheme.Scheme); err != nil {
 		panic("adding quay scheme: " + err.Error())
+	}
+	if err := securityv1alpha1.AddToScheme(scheme.Scheme); err != nil {
+		panic("adding security scheme: " + err.Error())
 	}
 
 	k8sClient, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})

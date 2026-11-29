@@ -18,6 +18,20 @@ type OrganizationRobot struct {
 	// Description is the free-text field (Quay allows up to 255 chars). The
 	// controller stores its opaque ownership token here.
 	Description string `json:"description,omitempty"`
+	// Token is the robot's password, which Quay returns to an organization
+	// administrator (or a superuser) on GET. It is secret material: callers
+	// write it only to the Secret it is delivered to and never log it or put it
+	// in status, events or errors.
+	Token string `json:"token,omitempty"`
+}
+
+// String redacts Token so a robot printed with %v or %+v never leaks it.
+func (r OrganizationRobot) String() string {
+	token := ""
+	if r.Token != "" {
+		token = "<redacted>"
+	}
+	return "{Name:" + r.Name + " Description:" + r.Description + " Token:" + token + "}"
 }
 
 // createOrganizationRobotRequest is the PUT
@@ -74,4 +88,17 @@ func (c *Client) DeleteOrganizationRobot(ctx context.Context, org, shortname str
 // is already absent, so the call is idempotent.
 func (c *Client) DeleteOrganizationRobotIfExists(ctx context.Context, org, shortname string) error {
 	return ignoreNotFound(c.DeleteOrganizationRobot(ctx, org, shortname))
+}
+
+// RegenerateOrganizationRobotToken replaces the token of the org robot
+// {org}+{shortname} via
+// POST /api/v1/organization/{orgname}/robots/{shortname}/regenerate, so any
+// copy of the old token stops working. It returns the robot with its new
+// token. A missing robot is returned as an *APIError reporting IsNotFound.
+func (c *Client) RegenerateOrganizationRobotToken(ctx context.Context, org, shortname string) (*OrganizationRobot, error) {
+	out := &OrganizationRobot{}
+	if err := c.doJSON(ctx, http.MethodPost, organizationRobotPath(org, shortname)+"/regenerate", nil, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

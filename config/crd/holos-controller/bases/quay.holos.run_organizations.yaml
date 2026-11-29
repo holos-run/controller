@@ -141,6 +141,96 @@ spec:
                 x-kubernetes-validations:
                 - message: name is immutable
                   rule: self == oldSelf
+              robot:
+                description: |-
+                  Robot declares a Quay robot account the controller creates in this
+                  organization, grants spec.robot.role on every repository, and delivers to
+                  the Secret spec.robot.secretRef names. When omitted, the controller
+                  manages no such robot and removes one it created earlier, along with its
+                  Secret.
+                properties:
+                  name:
+                    description: |-
+                      Name is the robot's short name. Quay names the robot
+                      "<organization>+<name>", which is the username in the delivered Secret.
+                      It is required and must be between 2 and 64 characters of lowercase
+                      letters, digits and underscores starting with a letter, which Quay
+                      requires of robot names; holos-owner, the ownership-marker robot, cannot
+                      match. Renaming the robot creates the new one and deletes the old one.
+                    maxLength: 64
+                    minLength: 2
+                    pattern: ^[a-z][a-z0-9_]+$
+                    type: string
+                  role:
+                    description: |-
+                      Role is the repository role the robot holds on every repository in the
+                      organization, both those that exist now and, through an organization
+                      default permission delegating to the robot, those created later. It is
+                      required with no default; write grants pull and push.
+                    enum:
+                    - read
+                    - write
+                    - admin
+                    type: string
+                  secretRef:
+                    description: |-
+                      SecretRef names the Secret the controller writes the robot's credential
+                      to. It is required. The controller writes the Secret only when a
+                      security.holos.run ReferenceGrant in secretRef.namespace has a from entry
+                      {group: quay.holos.run, kind: Organization, namespace: <this
+                      Organization's namespace>} and a to entry {group: "", kind: Secret, name:
+                      <secretRef.name>}. Here the grant authorizes a write, not a read: it lets
+                      this Organization put a credential into the namespace. A to entry without
+                      a name does not authorize the write. This applies even when the Secret is
+                      in the Organization's own namespace. Without the grant the RobotReady
+                      condition is False with reason RobotSecretNotGranted, a Secret the
+                      controller wrote earlier is deleted, and the robot's token is
+                      regenerated in Quay so a copy of the withdrawn token stops working.
+
+                      The Secret has type kubernetes.io/dockerconfigjson and these keys:
+
+                        - .dockerconfigjson: a Docker config whose auths entry for the registry
+                          host carries the robot's username, token and auth.
+                        - registry: the registry host, taken from the Quay API URL in the
+                          controller's credential (host and port, no scheme).
+                        - username: the robot's username, "<organization>+<name>".
+                        - token: the robot's token.
+
+                      The controller marks the Secret with the annotation
+                      quay.holos.run/robot-owner, whose value is
+                      "<namespace>/<name>/<uid>" of this Organization, and never overwrites or
+                      deletes a Secret without that exact value: an existing Secret it did not
+                      write sets RobotReady False with reason RobotSecretConflict. When the
+                      robot is created again or its token is regenerated in Quay, the Secret is
+                      updated. When this Organization, spec.robot, or the grant goes away, or
+                      secretRef changes, the Secret the controller wrote is deleted, before any
+                      call to Quay; when the robot itself stays, its token is then
+                      regenerated (see status.robot.tokenRevocationPending).
+                    properties:
+                      name:
+                        description: Name is the name of the Secret. It is required
+                          and has no default.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                      namespace:
+                        description: |-
+                          Namespace is the namespace of the Secret. It is required and has no
+                          default, even when it is the Organization's own namespace.
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                    required:
+                    - name
+                    - namespace
+                    type: object
+                required:
+                - name
+                - role
+                - secretRef
+                type: object
               syncedTeams:
                 description: |-
                   SyncedTeams is the set of Quay teams the controller manages for this
@@ -222,8 +312,8 @@ spec:
               conditions:
                 description: |-
                   Conditions are the current Accepted, Programmed, and Ready observations for
-                  the organization. They are omitted until the controller has reconciled the
-                  resource.
+                  the organization, plus RobotReady while spec.robot is set. They are
+                  omitted until the controller has reconciled the resource.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -334,6 +424,58 @@ spec:
                   reconciled. It is omitted until the first status write.
                 format: int64
                 type: integer
+              robot:
+                description: |-
+                  Robot records the robot and Secret the controller created for
+                  spec.robot. It is omitted when no robot has been delivered.
+                properties:
+                  delivered:
+                    description: |-
+                      Delivered reports that the robot's current token was written to
+                      secretRef. It is omitted until the first delivery.
+                    type: boolean
+                  name:
+                    description: Name is the robot's full username, "<organization>+<name>".
+                    type: string
+                  secretRef:
+                    description: |-
+                      SecretRef is the Secret the robot's credential is, or is to be,
+                      delivered to. It is recorded before the robot is created or the Secret
+                      written, so a later change to spec.robot still finds what to clean up.
+                    properties:
+                      name:
+                        description: Name is the name of the Secret. It is required
+                          and has no default.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                      namespace:
+                        description: |-
+                          Namespace is the namespace of the Secret. It is required and has no
+                          default, even when it is the Organization's own namespace.
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                    required:
+                    - name
+                    - namespace
+                    type: object
+                  tokenRevocationPending:
+                    description: |-
+                      TokenRevocationPending reports that a delivered Secret was withdrawn,
+                      because the ReferenceGrant went away or secretRef changed, and the
+                      robot's token has not yet been regenerated in Quay. Deleting the Secret
+                      does not invalidate a copy of the token; regenerating it does. The
+                      controller deletes the Secret without calling Quay, so the Secret goes
+                      even while Quay is unreachable, and regenerates the token on its next
+                      reconcile that reaches Quay. It is omitted when nothing is pending.
+                    type: boolean
+                required:
+                - name
+                - secretRef
+                type: object
             type: object
         type: object
     served: true

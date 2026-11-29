@@ -19,9 +19,12 @@ import (
 	"flag"
 	"os"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -43,15 +46,40 @@ import (
 // controller-gen emits config/deploy/holos-controller/rbac/role.yaml; the
 // reconcilers added in later phases use exactly these verbs.
 //
-// Secrets are limited to get and create (never list/watch): the reconcilers
-// resolve only the specific credential/webhook-URL Secrets a CR names, via the
-// manager's non-caching APIReader, so the controller never enumerates Secrets
-// cluster-wide. The create verb is for the Client reconciler's
+// Secrets: the reconcilers read only the specific credential, webhook-URL and
+// password Secrets a CR names, via the manager's non-caching APIReader, so no
+// Secret data is ever cached. The create verb is for the Client reconciler's
 // generate-once delivery of a confidential client's secret into the Secret named
-// by the resource's spec.secretRef; it create-if-absent only and never updates an
-// existing Secret, so the delivered value stays stable (the Runtime Secret
-// Handling guardrail). The delivered Secret is owner-referenced for GC, not
-// Owns-watched, so no cluster-wide Secret informer is needed.
+// by its spec.secretRef (create-if-absent only, owner-referenced for GC).
+//
+// The Organization reconciler adds update, delete, list and watch (its RBAC
+// markers live in internal/controller/quay/organization_controller.go) for the
+// spec.robot push credential, which it writes into a Secret in another
+// namespace:
+//
+//   - update rewrites that Secret when the robot is made again or its token is
+//     regenerated in Quay;
+//   - delete removes it when the ReferenceGrant is withdrawn, spec.robot or its
+//     secretRef changes, or the Organization is deleted (owner references
+//     cannot cross namespaces, so garbage collection cannot do it);
+//   - list and watch back a metadata-only Secret watch, so a deleted or edited
+//     robot Secret is re-checked promptly. The manager's cache restricts that
+//     informer to Secrets labeled quay.holos.run/robot-secret=true (the
+//     selector is sent to the API server, so other Secrets are not listed or
+//     watched by the cache) and strips each cached object to its identity,
+//     labels and the robot-owner annotation, dropping managedFields and
+//     last-applied-configuration (which can carry Secret data). The RBAC
+//     verbs themselves cannot carry a label selector, so the role would allow
+//     an unrestricted list; the controller does not make one.
+//
+// These verbs are cluster-wide because the target namespace is whatever a
+// ReferenceGrant allows; RBAC cannot narrow them to the Secrets the controller
+// wrote. The real gates are in the reconciler: a write needs a
+// security.holos.run ReferenceGrant in the target namespace whose to entry
+// names that Secret, and an update or delete needs the Secret's
+// quay.holos.run/robot-owner annotation to name the Organization by
+// namespace, name and UID. The controller already held cluster-wide get on
+// Secrets, so list adds enumeration, not access to data it could not read.
 //
 // +kubebuilder:rbac:groups=quay.holos.run,resources=organizations;repositories,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=quay.holos.run,resources=organizations/status;repositories/status,verbs=get;update;patch
@@ -137,7 +165,15 @@ func main() {
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                 scheme,
+		Scheme: scheme,
+		// Secrets are never read from the cache (reconcilers read them through
+		// the APIReader); the only Secret informer is the Organization
+		// controller's robot-Secret watch, restricted and stripped here.
+		Cache: cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Secret{}: quaycontroller.RobotSecretCacheByObject(),
+			},
+		},
 		Metrics:                metricsOptions,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,

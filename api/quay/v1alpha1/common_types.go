@@ -76,6 +76,10 @@ const (
 	// ConditionWebhookConfigured reports whether a Repository's repo_push webhook
 	// reflects the desired URL source.
 	ConditionWebhookConfigured = "WebhookConfigured"
+	// ConditionRobotReady reports whether an Organization's spec.robot exists in
+	// Quay, holds its role on every repository and in a default permission, and
+	// its credential is in the Secret spec.robot.secretRef names.
+	ConditionRobotReady = "RobotReady"
 )
 
 // Condition reasons used by quay.holos.run resources. Reasons are stable,
@@ -96,4 +100,20 @@ const (
 	ReasonInvalidWebhook       = "InvalidWebhook"
 	ReasonWebhookConfigured    = "WebhookConfigured"
 	ReasonWebhookNotConfigured = "WebhookNotConfigured"
+
+	// ReasonRobotReady: the robot, its repository grants, its default
+	// permission and its Secret are in place.
+	ReasonRobotReady = "RobotReady"
+	// ReasonRobotSecretNotGranted: no ReferenceGrant in the Secret's namespace
+	// lets this Organization write the Secret by name.
+	ReasonRobotSecretNotGranted = "RobotSecretNotGranted"
+	// ReasonRobotSecretConflict: a Secret of that name exists and was not
+	// written for this Organization, so the controller will not overwrite it.
+	ReasonRobotSecretConflict = "RobotSecretConflict"
+	// ReasonRobotConflict: a Quay robot of that name exists and was not created
+	// for this Organization.
+	ReasonRobotConflict = "RobotConflict"
+	// ReasonRobotError: a Quay or Kubernetes call for the robot failed; the
+	// controller retries.
+	ReasonRobotError = "RobotError"
 )

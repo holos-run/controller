@@ -2,6 +2,7 @@ package quay
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 )
@@ -127,6 +128,52 @@ func (c *Client) DeleteRepository(ctx context.Context, ns, repo string) error {
 // already absent, so the call is idempotent.
 func (c *Client) DeleteRepositoryIfExists(ctx context.Context, ns, repo string) error {
 	return ignoreNotFound(c.DeleteRepository(ctx, ns, repo))
+}
+
+// listRepositoriesResponse is one page of GET /api/v1/repository. Quay sets
+// NextPage to an opaque token while more repositories remain and omits it on
+// the last page.
+type listRepositoriesResponse struct {
+	Repositories []Repository `json:"repositories"`
+	NextPage     string       `json:"next_page,omitempty"`
+}
+
+// maxRepositoryPages bounds how many pages ListRepositories follows, so a
+// server that keeps returning a next_page cannot hold a reconcile forever.
+const maxRepositoryPages = 1000
+
+// ListRepositories returns every repository in namespace ns via
+// GET /api/v1/repository?namespace={ns}, following Quay's next_page token from
+// the first page until Quay omits it. The caller must be able to see the
+// namespace's private repositories (an organization administrator or a
+// superuser) for the list to be complete.
+func (c *Client) ListRepositories(ctx context.Context, ns string) ([]Repository, error) {
+	var all []Repository
+	nextPage := ""
+	for page := 0; ; page++ {
+		if page >= maxRepositoryPages {
+			return nil, fmt.Errorf("quay %s: listing repositories in %q: more than %d pages", c.host(), ns, maxRepositoryPages)
+		}
+		q := url.Values{}
+		q.Set("namespace", ns)
+		if nextPage != "" {
+			q.Set("next_page", nextPage)
+		}
+		out := &listRepositoriesResponse{}
+		if err := c.doJSON(ctx, http.MethodGet, "/api/v1/repository?"+q.Encode(), nil, out); err != nil {
+			return nil, err
+		}
+		for _, r := range out.Repositories {
+			if r.Namespace == "" {
+				r.Namespace = ns
+			}
+			all = append(all, r)
+		}
+		if out.NextPage == "" || out.NextPage == nextPage {
+			return all, nil
+		}
+		nextPage = out.NextPage
+	}
 }
 
 // repositoryPath builds the /api/v1/repository/{ns}/{repo} path with each

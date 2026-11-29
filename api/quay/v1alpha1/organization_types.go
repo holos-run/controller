@@ -94,6 +94,116 @@ type SyncedTeam struct {
 	RepositoryPermission *RepositoryRole `json:"repositoryPermission,omitempty"`
 }
 
+// RobotSecretReference names the Secret a Robot's credential is written to.
+// The namespace is always explicit: the Secret may live outside the
+// Organization's namespace, and the write is authorized by a
+// security.holos.run ReferenceGrant in that namespace.
+type RobotSecretReference struct {
+	// Namespace is the namespace of the Secret. It is required and has no
+	// default, even when it is the Organization's own namespace.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Namespace string `json:"namespace"`
+
+	// Name is the name of the Secret. It is required and has no default.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	Name string `json:"name"`
+}
+
+// Robot declares one Quay robot account the controller creates in the
+// organization, grants a role on every repository in it, and delivers to a
+// Secret. It is separate from the ownership-marker robot the controller keeps
+// in every organization it owns (holos-owner), so creating or deleting one
+// never touches the other.
+type Robot struct {
+	// Name is the robot's short name. Quay names the robot
+	// "<organization>+<name>", which is the username in the delivered Secret.
+	// It is required and must be between 2 and 64 characters of lowercase
+	// letters, digits and underscores starting with a letter, which Quay
+	// requires of robot names; holos-owner, the ownership-marker robot, cannot
+	// match. Renaming the robot creates the new one and deletes the old one.
+	//
+	// +kubebuilder:validation:MinLength=2
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9_]+$`
+	Name string `json:"name"`
+
+	// Role is the repository role the robot holds on every repository in the
+	// organization, both those that exist now and, through an organization
+	// default permission delegating to the robot, those created later. It is
+	// required with no default; write grants pull and push.
+	Role RepositoryRole `json:"role"`
+
+	// SecretRef names the Secret the controller writes the robot's credential
+	// to. It is required. The controller writes the Secret only when a
+	// security.holos.run ReferenceGrant in secretRef.namespace has a from entry
+	// {group: quay.holos.run, kind: Organization, namespace: <this
+	// Organization's namespace>} and a to entry {group: "", kind: Secret, name:
+	// <secretRef.name>}. Here the grant authorizes a write, not a read: it lets
+	// this Organization put a credential into the namespace. A to entry without
+	// a name does not authorize the write. This applies even when the Secret is
+	// in the Organization's own namespace. Without the grant the RobotReady
+	// condition is False with reason RobotSecretNotGranted, a Secret the
+	// controller wrote earlier is deleted, and the robot's token is
+	// regenerated in Quay so a copy of the withdrawn token stops working.
+	//
+	// The Secret has type kubernetes.io/dockerconfigjson and these keys:
+	//
+	//   - .dockerconfigjson: a Docker config whose auths entry for the registry
+	//     host carries the robot's username, token and auth.
+	//   - registry: the registry host, taken from the Quay API URL in the
+	//     controller's credential (host and port, no scheme).
+	//   - username: the robot's username, "<organization>+<name>".
+	//   - token: the robot's token.
+	//
+	// The controller marks the Secret with the annotation
+	// quay.holos.run/robot-owner, whose value is
+	// "<namespace>/<name>/<uid>" of this Organization, and never overwrites or
+	// deletes a Secret without that exact value: an existing Secret it did not
+	// write sets RobotReady False with reason RobotSecretConflict. When the
+	// robot is created again or its token is regenerated in Quay, the Secret is
+	// updated. When this Organization, spec.robot, or the grant goes away, or
+	// secretRef changes, the Secret the controller wrote is deleted, before any
+	// call to Quay; when the robot itself stays, its token is then
+	// regenerated (see status.robot.tokenRevocationPending).
+	SecretRef RobotSecretReference `json:"secretRef"`
+}
+
+// RobotStatus records the robot and Secret the controller manages for
+// spec.robot, so a later change to spec.robot, or its removal, cleans up the
+// previous ones.
+type RobotStatus struct {
+	// Name is the robot's full username, "<organization>+<name>".
+	Name string `json:"name"`
+
+	// SecretRef is the Secret the robot's credential is, or is to be,
+	// delivered to. It is recorded before the robot is created or the Secret
+	// written, so a later change to spec.robot still finds what to clean up.
+	SecretRef RobotSecretReference `json:"secretRef"`
+
+	// Delivered reports that the robot's current token was written to
+	// secretRef. It is omitted until the first delivery.
+	//
+	// +optional
+	Delivered bool `json:"delivered,omitempty"`
+
+	// TokenRevocationPending reports that a delivered Secret was withdrawn,
+	// because the ReferenceGrant went away or secretRef changed, and the
+	// robot's token has not yet been regenerated in Quay. Deleting the Secret
+	// does not invalidate a copy of the token; regenerating it does. The
+	// controller deletes the Secret without calling Quay, so the Secret goes
+	// even while Quay is unreachable, and regenerates the token on its next
+	// reconcile that reaches Quay. It is omitted when nothing is pending.
+	//
+	// +optional
+	TokenRevocationPending bool `json:"tokenRevocationPending,omitempty"`
+}
+
 // OrganizationSpec describes the Quay organization the platform controller
 // creates, adopts, and keeps in sync. Repositories are declared separately with
 // Repository resources. The only authentication input is credentialsSecretRef,
@@ -166,14 +276,23 @@ type OrganizationSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	SyncedTeams []SyncedTeam `json:"syncedTeams,omitempty"`
+
+	// Robot declares a Quay robot account the controller creates in this
+	// organization, grants spec.robot.role on every repository, and delivers to
+	// the Secret spec.robot.secretRef names. When omitted, the controller
+	// manages no such robot and removes one it created earlier, along with its
+	// Secret.
+	//
+	// +optional
+	Robot *Robot `json:"robot,omitempty"`
 }
 
 // OrganizationStatus reports what the controller most recently observed and
 // changed in Quay for an Organization.
 type OrganizationStatus struct {
 	// Conditions are the current Accepted, Programmed, and Ready observations for
-	// the organization. They are omitted until the controller has reconciled the
-	// resource.
+	// the organization, plus RobotReady while spec.robot is set. They are
+	// omitted until the controller has reconciled the resource.
 	//
 	// +optional
 	// +listType=map
@@ -204,6 +323,12 @@ type OrganizationStatus struct {
 	// +optional
 	// +listType=set
 	ManagedTeams []string `json:"managedTeams,omitempty"`
+
+	// Robot records the robot and Secret the controller created for
+	// spec.robot. It is omitted when no robot has been delivered.
+	//
+	// +optional
+	Robot *RobotStatus `json:"robot,omitempty"`
 
 	// LastValidatedTime is the last time the controller successfully read Quay and
 	// confirmed or restored the declared organization state. It is omitted until
