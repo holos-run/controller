@@ -151,6 +151,14 @@ spec:
                   Custodians optionally lists the custodian group(s) whose members may manage
                   this group's membership (the custodian model). An empty or omitted list
                   means no delegated custodian management is configured for this group.
+
+                  Custodians require Keycloak fine-grained admin permissions v2 (FGAP v2)
+                  on the realm (adminPermissionsEnabled: true), because delegation is
+                  written as policies and permissions on the realm's admin-permissions
+                  client, which exists only when FGAP v2 is enabled. Without it the group
+                  reports Ready=False and nothing is granted. Writing those policies needs
+                  the realm-management manage-realm role on the controller's credential.
+                  A group without custodians needs neither.
                 items:
                   description: |-
                     CustodianReference names a custodian group that may manage the membership of

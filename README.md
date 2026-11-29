@@ -40,6 +40,48 @@ its own namespace, `holos-controller-quay-creds` and
 `credentialsSecretRef`. It never creates them: whatever installs the controller
 provides them.
 
+## Keycloak realm requirements
+
+A `Group` with `custodians` requires Keycloak fine-grained admin permissions
+v2 (FGAP v2) on its realm. Groups without custodians need none of this.
+
+**Why.** FGAP v2 is Keycloak's only way to grant scoped admin rights over
+specific groups and users without giving a realm-wide admin role; the legacy
+v1 fine-grained permissions are a different model the controller does not use.
+The controller writes custodian delegation as Authorization Services policies
+and permissions on the realm's `admin-permissions` client, which Keycloak
+creates only when the realm has `adminPermissionsEnabled: true` (server feature
+`ADMIN_FINE_GRAINED_AUTHZ_V2`, on by default in Keycloak 26). Without that
+client the `Group` reports `Ready=False` with `the "admin-permissions" client
+is not present; FGAP v2 must be enabled to configure custodians`, and nothing
+is granted.
+
+**What a custodian gets.** For each delegated group, the policy
+`holos:custodians:<path>` and the permission `holos:membership:<path>`
+(`manage-membership` on that group). Across all delegated groups, the policy
+`holos:custodian-directory` and the permissions `holos:custodian-groups`
+(`view` on every delegated group) and `holos:custodian-users` (`view` and
+`manage-group-membership` on all users of the realm). `view` on users lets a
+custodian read every user's full record. Custodians are never granted
+`view-members` or `manage-members`, and a legacy `manage-members` grant is
+removed.
+
+**Enabling it** on an existing realm creates the `admin-permissions` client:
+
+```sh
+curl -X PUT "$KEYCLOAK/admin/realms/<realm>" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"adminPermissionsEnabled": true}'
+```
+
+**The controller's credential** needs the `realm-management` client role
+`manage-realm` to write the `admin-permissions` client's policies and
+permissions; Keycloak special-cases that client, so `manage-authorization`
+is refused with 403. `manage-realm` amounts to realm admin of that realm (for
+example, partial import checks only `manage-realm` and can import a user who
+holds `realm-admin`), so treat the controller's credential as a realm
+administrator of every realm where it manages custodians.
+
 ## Install
 
 The CRDs and the manager are kustomize bases:
