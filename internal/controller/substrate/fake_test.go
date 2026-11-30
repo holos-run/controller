@@ -7,6 +7,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -15,6 +16,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
+	"go.holos.run/controller/internal/substrate"
 	ateapi "go.holos.run/controller/internal/substrate/ateapi/v1"
 )
 
@@ -38,6 +40,11 @@ type fakeSubstrate struct {
 	deleteBlocked int
 	// failPolicyUpdate, if set, is UpdateAtespaceAccessPolicy's error.
 	failPolicyUpdate error
+	// hang makes GetAtespaceAccessPolicy wait until its caller gives up, as
+	// a stuck API server would.
+	hang bool
+	// callTimeout is the client's per-call bound; zero is the default.
+	callTimeout time.Duration
 }
 
 func newFakeSubstrate() *fakeSubstrate {
@@ -132,6 +139,13 @@ func (f *fakeSubstrate) DeleteAtespace(ctx context.Context, req *ateapi.DeleteAt
 }
 
 func (f *fakeSubstrate) GetAtespaceAccessPolicy(ctx context.Context, req *ateapi.GetAtespaceAccessPolicyRequest) (*ateapi.AccessPolicy, error) {
+	f.mu.Lock()
+	hang := f.hang
+	f.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record(ctx, "GetAtespaceAccessPolicy")
@@ -280,6 +294,7 @@ func (f *fakeSubstrate) serve(t *testing.T) func(context.Context) (Control, erro
 		conn, err := grpc.NewClient("passthrough:///bufnet",
 			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
 			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(substrate.CallTimeout(f.callTimeout)),
 		)
 		if err != nil {
 			return nil, err

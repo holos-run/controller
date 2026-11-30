@@ -452,3 +452,103 @@ func TestServiceAccountTokenSource(t *testing.T) {
 		t.Errorf("Token for a missing ServiceAccount = %v, want a credentialError", err)
 	}
 }
+
+func TestAtespaceLeavesAnOwnerItDidNotAdd(t *testing.T) {
+	fake := newFakeSubstrate()
+	r, _ := newReconciler(t, fake, &fakeTokens{})
+	obj := newAtespace(t, "owners-own", substratev1alpha1.DeletionPolicyOrphan)
+	if err := settle(t, r, obj); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	// An owner adds a member through the API, and later the spec names it
+	// too, and then drops it again.
+	fake.mu.Lock()
+	fake.policies["owners-own"].Bindings[0].Members = append(fake.policies["owners-own"].Bindings[0].Members, added)
+	fake.mu.Unlock()
+	got := get(t, obj)
+	got.Spec.Owners = []substratev1alpha1.Principal{owner, added}
+	if err := k8sClient.Update(context.Background(), got); err != nil {
+		t.Fatalf("naming the member: %v", err)
+	}
+	if err := settle(t, r, obj); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if managed := get(t, obj).Status.ManagedBindings; len(managed) != 1 || !slices.Equal(managed[0].Members, []substratev1alpha1.Principal{owner}) {
+		t.Errorf("managedBindings = %v, want only the owner the controller added", managed)
+	}
+	got = get(t, obj)
+	got.Spec.Owners = []substratev1alpha1.Principal{owner}
+	if err := k8sClient.Update(context.Background(), got); err != nil {
+		t.Fatalf("dropping the member: %v", err)
+	}
+	if err := settle(t, r, obj); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if !slices.Equal(members(fake.policy("owners-own"), "owner"), []string{owner, added}) {
+		t.Errorf("owners = %v, want the member the owner added kept", members(fake.policy("owners-own"), "owner"))
+	}
+	deleteAndSettle(t, r, obj)
+}
+
+func TestAtespaceAdoptedAndRecreatedStaysAdopted(t *testing.T) {
+	fake := newFakeSubstrate()
+	fake.atespaces["recreated"] = "00000000-0000-4000-8000-555555555555"
+	r, _ := newReconciler(t, fake, &fakeTokens{})
+	obj := newAtespace(t, "recreated", "")
+	if err := settle(t, r, obj); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if c := get(t, obj).Status.Created; c == nil || *c {
+		t.Fatalf("created = %v, want false", c)
+	}
+
+	// The atespace is deleted in Substrate; the controller makes it again.
+	fake.mu.Lock()
+	delete(fake.atespaces, "recreated")
+	delete(fake.policies, "recreated")
+	fake.mu.Unlock()
+	if _, err := reconcileOnce(t, r, obj); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	got := get(t, obj)
+	if got.Status.Created == nil || *got.Status.Created {
+		t.Errorf("created = %v, want false kept", got.Status.Created)
+	}
+	if got.Status.UID == "00000000-0000-4000-8000-555555555555" || got.Status.LastDriftTime == nil {
+		t.Errorf("status = %+v, want the new uid and a drift stamp", got.Status)
+	}
+
+	// So an omitted deletionPolicy still orphans it.
+	deleteAndSettle(t, r, obj)
+	if !gone(t, obj) {
+		t.Error("Atespace still present")
+	}
+	if _, ok := fake.atespaces["recreated"]; !ok || fake.callCount("DeleteAtespace") != 0 {
+		t.Error("an adopted atespace was deleted under an omitted deletionPolicy")
+	}
+}
+
+func TestAtespaceAHungAPIFailsTheReconcile(t *testing.T) {
+	fake := newFakeSubstrate()
+	fake.hang = true
+	fake.callTimeout = 200 * time.Millisecond
+	r, _ := newReconciler(t, fake, &fakeTokens{})
+	obj := newAtespace(t, "hung", substratev1alpha1.DeletionPolicyOrphan)
+
+	start := time.Now()
+	err := settle(t, r, obj)
+	if status.Code(errors.Unwrap(err)) != codes.DeadlineExceeded {
+		t.Fatalf("reconcile = %v, want DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("reconcile took %v, want the call bounded", elapsed)
+	}
+	if c := ready(get(t, obj)); c == nil || c.Reason != substratev1alpha1.ReasonSubstrateError {
+		t.Errorf("Ready = %+v, want SubstrateError", c)
+	}
+	fake.mu.Lock()
+	fake.hang = false
+	fake.mu.Unlock()
+	deleteAndSettle(t, r, obj)
+}

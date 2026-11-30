@@ -35,14 +35,20 @@ func toAPIBindings(desired []substratev1alpha1.AtespaceBinding) []*ateapi.Bindin
 	return out
 }
 
-// mergeBindings heals an existing policy's bindings toward the desired ones and
-// reports whether anything changed. A member the controller bound before
-// (managed) that is no longer desired is removed from its role; a desired
-// member missing from its role is added, to the role's first binding or to a
-// new binding at the end. Every other member stays, so whatever an owner added
-// through Substrate's API is left as it is. A binding left with no member is
-// dropped, since the API refuses one.
-func mergeBindings(current []*ateapi.Binding, desired, managed []substratev1alpha1.AtespaceBinding) ([]*ateapi.Binding, bool) {
+// mergeBindings heals an existing policy's bindings toward the desired ones.
+// It returns the new bindings, whether anything changed, and the members the
+// controller now manages. A member the controller manages (managed) that is no
+// longer desired is removed from its role; a desired member missing from its
+// role is added, to the role's first binding or to a new binding at the end.
+// Every other member stays, so whatever an owner added through Substrate's API
+// is left as it is. A binding left with no member is dropped, since the API
+// refuses one.
+//
+// The controller manages a member only if it added it, now or before: a
+// member already in the policy when the spec first names it, such as one an
+// owner added through the API, stays the owner's, and is left in place when
+// the spec drops it again.
+func mergeBindings(current []*ateapi.Binding, desired, managed []substratev1alpha1.AtespaceBinding) ([]*ateapi.Binding, bool, []substratev1alpha1.AtespaceBinding) {
 	want := byRole(desired)
 	had := byRole(managed)
 	changed := false
@@ -63,21 +69,31 @@ func mergeBindings(current []*ateapi.Binding, desired, managed []substratev1alph
 		out = append(out, &ateapi.Binding{Role: b.GetRole(), Members: members})
 	}
 
+	var next []substratev1alpha1.AtespaceBinding
 	for _, d := range desired {
+		var mine []substratev1alpha1.Principal
 		for _, m := range d.Members {
 			member := string(m)
 			if hasMember(out, d.Role, member) {
+				// Already bound: the controller's only if it bound it before.
+				if slices.Contains(had[d.Role], member) {
+					mine = append(mine, m)
+				}
 				continue
 			}
 			changed = true
+			mine = append(mine, m)
 			if i := slices.IndexFunc(out, func(b *ateapi.Binding) bool { return b.GetRole() == d.Role }); i >= 0 {
 				out[i].Members = append(out[i].Members, member)
 				continue
 			}
 			out = append(out, &ateapi.Binding{Role: d.Role, Members: []string{member}})
 		}
+		if len(mine) > 0 {
+			next = append(next, substratev1alpha1.AtespaceBinding{Role: d.Role, Members: mine})
+		}
 	}
-	return out, changed
+	return out, changed, next
 }
 
 func byRole(bindings []substratev1alpha1.AtespaceBinding) map[string][]string {

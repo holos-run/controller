@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -37,6 +38,26 @@ type Config struct {
 	// is read on every Dial, so a rotated bundle is picked up without a
 	// restart.
 	CAFile string
+	// CallTimeout bounds each call. Zero is DefaultCallTimeout.
+	CallTimeout time.Duration
+}
+
+// DefaultCallTimeout bounds each call to Substrate's API, as the atespace Job's
+// grpcurl -max-time 30 does, so an API that hangs fails the reconcile of one
+// Atespace rather than holding a worker, and every Atespace behind it, forever.
+const DefaultCallTimeout = 30 * time.Second
+
+// CallTimeout is a unary interceptor that gives each call a deadline of d,
+// or keeps the caller's if it is sooner.
+func CallTimeout(d time.Duration) grpc.UnaryClientInterceptor {
+	if d <= 0 {
+		d = DefaultCallTimeout
+	}
+	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		ctx, cancel := context.WithTimeout(ctx, d)
+		defer cancel()
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
 }
 
 // Conn is an open connection to Substrate's API.
@@ -67,6 +88,7 @@ func Dial(cfg Config, tokens TokenSource) (*Conn, error) {
 	conn, err := grpc.NewClient(cfg.Address,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithPerRPCCredentials(bearer{tokens: tokens}),
+		grpc.WithUnaryInterceptor(CallTimeout(cfg.CallTimeout)),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("substrate: dialing %s: %w", cfg.Address, err)

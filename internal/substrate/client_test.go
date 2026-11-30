@@ -8,11 +8,14 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
 )
 
 type staticTokens string
@@ -82,5 +85,32 @@ func TestBearer(t *testing.T) {
 	}
 	if !b.RequireTransportSecurity() {
 		t.Error("a bearer token must need transport security")
+	}
+}
+
+func TestCallTimeout(t *testing.T) {
+	invoker := func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	start := time.Now()
+	err := CallTimeout(50*time.Millisecond)(context.Background(), "/m", nil, nil, nil, invoker)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("call = %v, want DeadlineExceeded", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Error("the call was not bounded")
+	}
+
+	// A caller's sooner deadline is kept.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	var got time.Time
+	_ = CallTimeout(time.Hour)(ctx, "/m", nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		got, _ = ctx.Deadline()
+		return nil
+	})
+	if time.Until(got) > time.Minute {
+		t.Errorf("deadline = %v, want the caller's", got)
 	}
 }

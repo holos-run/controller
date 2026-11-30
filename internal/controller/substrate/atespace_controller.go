@@ -175,7 +175,12 @@ func (r *AtespaceReconciler) ensureAtespace(ctx context.Context, api Control, ob
 		m.any = true
 		m.drift = m.drift || obj.Status.UID != ""
 		obj.Status.UID = created.GetMetadata().GetUid()
-		obj.Status.Created = ptr(true)
+		// Ownership is recorded once. An adopted atespace deleted in
+		// Substrate and made again here stays adopted, so an omitted
+		// deletionPolicy still orphans it rather than turning into Delete.
+		if obj.Status.Created == nil {
+			obj.Status.Created = ptr(true)
+		}
 		return substratev1alpha1.ReasonCreated, nil
 	case substrate.IsAlreadyExists(err):
 		got, err := api.GetAtespace(ctx, &ateapi.GetAtespaceRequest{Atespace: &ateapi.ObjectRef{Name: obj.Name}})
@@ -221,10 +226,12 @@ func (r *AtespaceReconciler) ensurePolicy(ctx context.Context, api Control, obj 
 		// A policy this resource had managed and that is gone was deleted
 		// through the API.
 		m.drift = m.drift || len(obj.Status.ManagedBindings) > 0
+		// Every member of a policy the controller creates is its own.
+		obj.Status.ManagedBindings = desired
 	case err != nil:
 		return fmt.Errorf("reading the access policy of atespace %q: %w", obj.Name, err)
 	default:
-		bindings, changed := mergeBindings(policy.GetBindings(), desired, obj.Status.ManagedBindings)
+		bindings, changed, managed := mergeBindings(policy.GetBindings(), desired, obj.Status.ManagedBindings)
 		if changed {
 			if _, err := api.UpdateAtespaceAccessPolicy(ctx, &ateapi.UpdateAtespaceAccessPolicyRequest{
 				Atespace: ref,
@@ -241,8 +248,8 @@ func (r *AtespaceReconciler) ensurePolicy(ctx context.Context, api Control, obj 
 			}
 			m.any = true
 		}
+		obj.Status.ManagedBindings = managed
 	}
-	obj.Status.ManagedBindings = desired
 	return nil
 }
 

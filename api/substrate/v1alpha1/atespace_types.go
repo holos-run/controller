@@ -81,7 +81,9 @@ type AtespaceSpec struct {
 	// atespace's access policy, named default. At least one is required. The
 	// controller adds each one that is missing and leaves every other member
 	// of the binding, so an owner added through Substrate's API stays. A
-	// principal removed from this list is removed from the binding.
+	// principal removed from this list is removed from the binding only if
+	// the controller added it there; one that was already bound when this
+	// list first named it is left in place.
 	//
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=100
@@ -149,16 +151,20 @@ type AtespaceStatus struct {
 	// Created records whether this resource created the atespace. True means
 	// an omitted deletionPolicy deletes it; false means the atespace already
 	// existed and was adopted, so an omitted deletionPolicy orphans it. It is
-	// omitted until the controller has recorded ownership.
+	// recorded once: an adopted atespace that is deleted in Substrate and made
+	// again by the controller stays adopted. It is omitted until the
+	// controller has recorded ownership.
 	//
 	// +optional
 	Created *bool `json:"created,omitempty"`
 
-	// ManagedBindings are the access policy members the controller bound,
-	// by role, at the last successful reconcile. A member listed here and
-	// no longer in the spec is removed from the policy; a member the
-	// controller never bound is never removed. Omitted until the policy has
-	// been reconciled.
+	// ManagedBindings are the access policy members the controller itself
+	// added, by role, and still keeps, as of the last successful reconcile.
+	// A member listed here and no longer in the spec is removed from the
+	// policy. A member the spec names that was already in the policy before
+	// the controller bound it, such as one an owner added through the API,
+	// is not listed, and is never removed. Omitted until the policy has been
+	// reconciled, or while the controller has added no member.
 	//
 	// +optional
 	// +listType=map
