@@ -11,15 +11,18 @@ reconcilers. Read the one for the directory you change.
 
 ## Layout
 
-- `api/<group>/v1alpha1`: the `quay.holos.run`, `keycloak.holos.run` and
-  `security.holos.run` types. Their doc comments are the `kubectl explain`
-  text and the CRD descriptions.
+- `api/<group>/v1alpha1`: the `quay.holos.run`, `keycloak.holos.run`,
+  `security.holos.run` and `substrate.holos.run` types. Their doc comments
+  are the `kubectl explain` text and the CRD descriptions.
 - `cmd/holos-controller`: the manager. `cmd/release`: the release program the
   Release workflow runs. `.github/release-signers`: the public keys a release
   tag may be signed by.
-- `internal/controller/{quay,keycloak,shared}`: the reconcilers and their
-  shared plumbing. `internal/quay` and `internal/keycloak`: the REST clients.
-  `internal/referencegrant`: the ReferenceGrant authorization helper.
+- `internal/controller/{quay,keycloak,substrate,shared}`: the reconcilers and
+  their shared plumbing. `internal/quay` and `internal/keycloak`: the REST
+  clients. `internal/substrate`: the gRPC client of Agent Substrate's API,
+  whose generated code in `internal/substrate/ateapi/v1` is copied from
+  Substrate and never edited by hand. `internal/referencegrant`: the
+  ReferenceGrant authorization helper.
   `internal/crdstatus`: a test of the generated CRDs' status shape.
 - `config/crd/holos-controller/bases` and `config/deploy/holos-controller/rbac`
   are generated; never edit them by hand.

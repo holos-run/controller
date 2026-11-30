@@ -121,3 +121,27 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - substrate.holos.run
+  resources:
+  - atespaces
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - substrate.holos.run
+  resources:
+  - atespaces/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - substrate.holos.run
+  resources:
+  - atespaces/status
+  verbs:
+  - get
+  - patch
+  - update

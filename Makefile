@@ -72,11 +72,12 @@ generate: controller-gen-tool ## Generate deepcopy methods (zz_generated.deepcop
 
 .PHONY: manifests
 manifests: controller-gen-tool ## Generate the CRDs under config/crd and the manager RBAC under config/deploy.
-	$(CONTROLLER_GEN) $(CRD_OPTIONS) paths="./api/keycloak/..." paths="./api/quay/..." paths="./api/security/..." \
+	$(CONTROLLER_GEN) $(CRD_OPTIONS) paths="./api/keycloak/..." paths="./api/quay/..." paths="./api/security/..." paths="./api/substrate/..." \
 		output:crd:artifacts:config=config/crd/holos-controller/bases
 	$(CONTROLLER_GEN) rbac:roleName=holos-controller-manager-role \
 		paths="./cmd/holos-controller/..." \
 		paths="./internal/controller/keycloak/..." paths="./internal/controller/quay/..." \
+		paths="./internal/controller/substrate/..." \
 		output:rbac:artifacts:config=config/deploy/holos-controller/rbac
 
 # check-generated regenerates everything and fails if the tree changed, so a
