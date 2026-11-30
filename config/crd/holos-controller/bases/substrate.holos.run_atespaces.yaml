@@ -1,0 +1,286 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: atespaces.substrate.holos.run
+spec:
+  group: substrate.holos.run
+  names:
+    categories:
+    - holos
+    - substrate
+    kind: Atespace
+    listKind: AtespaceList
+    plural: atespaces
+    singular: atespace
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .spec.deletionPolicy
+      name: Deletion
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    - jsonPath: .status.lastValidatedTime
+      name: Validated
+      priority: 1
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          Atespace declares an atespace in Agent Substrate and its access policy,
+          created, kept and deleted by the platform controller. The atespace's name
+          is this resource's name.
+
+          The controller serves this kind in one namespace only, the one it is
+          configured with, because an atespace is global in Substrate and making one
+          takes Substrate's global owner: the controller does not watch any other
+          namespace, so an Atespace there has no status and changes nothing. Whoever
+          may write an Atespace in that namespace may create, take over and delete
+          any atespace.
+
+          An atespace that already exists is adopted, not refused, so a resource
+          takes over an atespace another tool made, with its actors and templates.
+          That is why the kind has no spec.adopt and takes the atespace's name from
+          metadata.name rather than from the spec: the one namespace it is served in
+          is the platform's, which no tenant writes, so the name there is already the
+          claim on the atespace, and an existing atespace is the case to adopt.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: Spec is the desired state of the atespace.
+            properties:
+              deletionPolicy:
+                description: |-
+                  DeletionPolicy controls what happens to the atespace in Substrate when
+                  this resource is deleted. Delete deletes the atespace's actor templates,
+                  actors and tags, and then the atespace, whoever made them. Orphan leaves
+                  the atespace and everything in it, and removes only the finalizer, so
+                  another resource of the same name can adopt it later. When omitted, the
+                  behavior follows how the controller came to own the atespace: one this
+                  resource created is deleted, and one it adopted is orphaned.
+                enum:
+                - Delete
+                - Orphan
+                type: string
+              editors:
+                description: |-
+                  Editors are the principals the controller binds to the editor role of
+                  the atespace's access policy, with the same rules as owners. When
+                  omitted, the controller binds no editor, and removes from the editor
+                  binding only an editor it bound before.
+                items:
+                  description: |-
+                    Principal is a member of an atespace access policy binding, written as
+                    Substrate writes it: a kind prefix and an identity, such as
+                    user:system:serviceaccount:my-project:ate-client.
+                  maxLength: 512
+                  minLength: 6
+                  pattern: ^user:\S+$
+                  type: string
+                maxItems: 100
+                type: array
+                x-kubernetes-list-type: set
+              owners:
+                description: |-
+                  Owners are the principals the controller binds to the owner role of the
+                  atespace's access policy, named default. At least one is required. The
+                  controller adds each one that is missing and leaves every other member
+                  of the binding, so an owner added through Substrate's API stays. A
+                  principal removed from this list is removed from the binding.
+                items:
+                  description: |-
+                    Principal is a member of an atespace access policy binding, written as
+                    Substrate writes it: a kind prefix and an identity, such as
+                    user:system:serviceaccount:my-project:ate-client.
+                  maxLength: 512
+                  minLength: 6
+                  pattern: ^user:\S+$
+                  type: string
+                maxItems: 100
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: set
+            required:
+            - owners
+            type: object
+          status:
+            description: Status is the observed state of the atespace.
+            properties:
+              conditions:
+                description: |-
+                  Conditions are the current Accepted, Programmed and Ready observations.
+                  They are omitted until the controller has reconciled the resource.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              created:
+                description: |-
+                  Created records whether this resource created the atespace. True means
+                  an omitted deletionPolicy deletes it; false means the atespace already
+                  existed and was adopted, so an omitted deletionPolicy orphans it. It is
+                  omitted until the controller has recorded ownership.
+                type: boolean
+              lastDriftTime:
+                description: |-
+                  LastDriftTime is the last time the controller put back a change made in
+                  Substrate. It is omitted until the first such repair.
+                format: date-time
+                type: string
+              lastMutatedTime:
+                description: |-
+                  LastMutatedTime is the last time the controller changed Substrate for
+                  this atespace: created it, or created or updated its access policy. It
+                  is omitted until the first change.
+                format: date-time
+                type: string
+              lastMutationReason:
+                description: |-
+                  LastMutationReason says why the last change happened. It is written
+                  with lastMutatedTime and omitted until the first change.
+                type: string
+              lastValidatedTime:
+                description: |-
+                  LastValidatedTime is the last time the controller read Substrate and
+                  confirmed or restored the atespace and its access policy. It is omitted
+                  until the first successful validation.
+                format: date-time
+                type: string
+              managedBindings:
+                description: |-
+                  ManagedBindings are the access policy members the controller bound,
+                  by role, at the last successful reconcile. A member listed here and
+                  no longer in the spec is removed from the policy; a member the
+                  controller never bound is never removed. Omitted until the policy has
+                  been reconciled.
+                items:
+                  description: |-
+                    AtespaceBinding records the members of one access policy role the
+                    controller manages.
+                  properties:
+                    members:
+                      description: Members are the principals the controller bound
+                        to the role.
+                      items:
+                        description: |-
+                          Principal is a member of an atespace access policy binding, written as
+                          Substrate writes it: a kind prefix and an identity, such as
+                          user:system:serviceaccount:my-project:ate-client.
+                        maxLength: 512
+                        minLength: 6
+                        pattern: ^user:\S+$
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: set
+                    role:
+                      description: Role is the access policy role, owner or editor.
+                      type: string
+                  required:
+                  - members
+                  - role
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - role
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: |-
+                  ObservedGeneration is the latest metadata.generation the controller has
+                  reconciled. It is omitted until the first status write.
+                format: int64
+                type: integer
+              uid:
+                description: |-
+                  UID is the atespace's uid in Substrate. It is omitted until the
+                  controller has created or adopted the atespace.
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: metadata.name is the atespace's name, and must be a DNS label of
+            at most 63 characters
+          rule: size(self.metadata.name) <= 63 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
+    served: true
+    storage: true
+    subresources:
+      status: {}

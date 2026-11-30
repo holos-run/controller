@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
@@ -33,8 +34,11 @@ import (
 	keycloakv1alpha1 "go.holos.run/controller/api/keycloak/v1alpha1"
 	quayv1alpha1 "go.holos.run/controller/api/quay/v1alpha1"
 	securityv1alpha1 "go.holos.run/controller/api/security/v1alpha1"
+	substratev1alpha1 "go.holos.run/controller/api/substrate/v1alpha1"
 	keycloakcontroller "go.holos.run/controller/internal/controller/keycloak"
 	quaycontroller "go.holos.run/controller/internal/controller/quay"
+	substratecontroller "go.holos.run/controller/internal/controller/substrate"
+	"go.holos.run/controller/internal/substrate"
 )
 
 // RBAC the manager needs once the reconcilers land: full
@@ -120,6 +124,7 @@ func init() {
 	utilruntimeMust(quayv1alpha1.AddToScheme(scheme))
 	utilruntimeMust(keycloakv1alpha1.AddToScheme(scheme))
 	utilruntimeMust(securityv1alpha1.AddToScheme(scheme))
+	utilruntimeMust(substratev1alpha1.AddToScheme(scheme))
 }
 
 func main() {
@@ -138,6 +143,22 @@ func main() {
 		"Enable leader election for controller manager. Ensures only one active manager.")
 	flag.BoolVar(&secureMetrics, "metrics-secure", false,
 		"If set, serve the metrics endpoint over HTTPS with authn/authz.")
+
+	// The substrate.holos.run Atespace reconciler is off unless
+	// --atespace-namespace names the one namespace it serves, which is also
+	// where the ServiceAccount whose tokens it calls Substrate's API with
+	// lives. Off, the manager neither watches the kind nor needs its CRD.
+	var atespaceNamespace, substrateAddress, substrateAudience, substrateCAFile, substrateServiceAccount string
+	flag.StringVar(&atespaceNamespace, "atespace-namespace", "",
+		"The one namespace whose substrate.holos.run Atespaces are reconciled. Empty turns the Atespace reconciler off.")
+	flag.StringVar(&substrateAddress, "substrate-api-address", "api.ate-system.svc:443",
+		"The host:port of Agent Substrate's API.")
+	flag.StringVar(&substrateAudience, "substrate-api-audience", "api.ate-system.svc",
+		"The audience of the ServiceAccount tokens Substrate's API accepts.")
+	flag.StringVar(&substrateCAFile, "substrate-ca-file", "/var/run/ate/api/ca.pem",
+		"A PEM bundle of the CAs that sign the certificate of Substrate's API. Read on every connection.")
+	flag.StringVar(&substrateServiceAccount, "substrate-service-account", "ate-client",
+		"The ServiceAccount in --atespace-namespace whose tokens, by TokenRequest, the controller calls Substrate's API with.")
 
 	// zap.Options{Development: false} selects the production encoder, which is
 	// JSON. Binding the options to the flag set makes JSON the default
@@ -164,16 +185,21 @@ func main() {
 		metricsOptions.TLSOpts = []func(*tls.Config){}
 	}
 
+	// Secrets are never read from the cache (reconcilers read them through
+	// the APIReader); the only Secret informer is the Organization
+	// controller's robot-Secret watch, restricted and stripped here. The
+	// Atespace informer, when the reconciler is on, holds the served
+	// namespace's alone, so an Atespace anywhere else is never reconciled.
+	byObject := map[client.Object]cache.ByObject{
+		&corev1.Secret{}: quaycontroller.RobotSecretCacheByObject(),
+	}
+	if atespaceNamespace != "" {
+		byObject[&substratev1alpha1.Atespace{}] = substratecontroller.CacheByObject(atespaceNamespace)
+	}
+
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme: scheme,
-		// Secrets are never read from the cache (reconcilers read them through
-		// the APIReader); the only Secret informer is the Organization
-		// controller's robot-Secret watch, restricted and stripped here.
-		Cache: cache.Options{
-			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Secret{}: quaycontroller.RobotSecretCacheByObject(),
-			},
-		},
+		Scheme:                 scheme,
+		Cache:                  cache.Options{ByObject: byObject},
 		Metrics:                metricsOptions,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
@@ -257,6 +283,34 @@ func main() {
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Client")
 		os.Exit(1)
+	}
+
+	// Register the Atespace reconciler where it is turned on. It calls
+	// Substrate's API as the ServiceAccount named by
+	// --substrate-service-account, a bootstrap global owner of Substrate, with
+	// a short-lived token from the TokenRequest API. The manager's own
+	// ServiceAccount needs create on serviceaccounts/token for that one
+	// ServiceAccount, which the deployment grants with a Role in the served
+	// namespace; no generated RBAC grants it.
+	if atespaceNamespace != "" {
+		tokens := &substratecontroller.ServiceAccountTokenSource{
+			Client:    mgr.GetClient(),
+			Namespace: atespaceNamespace,
+			Name:      substrateServiceAccount,
+			Audience:  substrateAudience,
+		}
+		cfg := substrate.Config{Address: substrateAddress, CAFile: substrateCAFile}
+		if err := (&substratecontroller.AtespaceReconciler{
+			Client:    mgr.GetClient(),
+			Namespace: atespaceNamespace,
+			Tokens:    tokens,
+			Connect: func(context.Context) (substratecontroller.Control, error) {
+				return substrate.Dial(cfg, tokens)
+			},
+		}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "unable to create controller", "controller", "Atespace")
+			os.Exit(1)
+		}
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
