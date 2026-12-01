@@ -83,6 +83,7 @@ const (
 	opEnsureClientRoleMapper = "ensure_client_role_mapper"
 	opEnsureAudienceMapper   = "ensure_audience_mapper"
 	opDeleteAudienceMapper   = "delete_audience_mapper"
+	opSetClientOwnerMarker   = "set_client_owner_marker"
 )
 
 var (

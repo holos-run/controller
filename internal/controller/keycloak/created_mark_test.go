@@ -92,13 +92,25 @@ func setupMarkNamespace(t *testing.T, ctx context.Context, ns string) {
 // CD applies the Client again a second later, and the reconcile the apply
 // triggers reads the Client from a cache that has the apply but not yet the
 // status write. It must not record a Conflict, and must not overwrite the
-// recorded create.
+// recorded create. Without the owner marker, only the reconciler's read of
+// the Client from the API server keeps the record.
 func TestClientCreateRacingApplyIsNotConflict(t *testing.T) {
 	if shared == nil {
 		t.Skip("envtest not provisioned")
 	}
+	for _, tc := range []struct {
+		name, ns   string
+		hideMarker bool
+	}{
+		{"with marker", "kc-mark-client-race", false},
+		{"without marker", "kc-mark-client-race-nomark", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testClientCreateRacingApply(t, tc.ns, tc.hideMarker) })
+	}
+}
+
+func testClientCreateRacingApply(t *testing.T, ns string, hideMarker bool) {
 	ctx := context.Background()
-	const ns = "kc-mark-client-race"
 	setupMarkNamespace(t, ctx, ns)
 
 	kclient := newMarkClient(ns, "machines-api", "machines-api", false)
@@ -107,6 +119,7 @@ func TestClientCreateRacingApplyIsNotConflict(t *testing.T) {
 	}
 	key := client.ObjectKeyFromObject(kclient)
 	fake := newFakeClient()
+	fake.hideOwnerMarker = hideMarker
 	r, recorder := newClientReconciler(fake, ns)
 	if _, err := reconcileClient(ctx, r, key); err != nil {
 		t.Fatalf("reconcile (finalizer): %v", err)
@@ -569,5 +582,327 @@ func TestUserMarkerBackfilled(t *testing.T) {
 	got := getUser(t, ctx, createdKey)
 	if status, _, _ := conditionStatus(got.Status.Conditions, ConditionReady); status != metav1.ConditionTrue || !got.Status.Created {
 		t.Errorf("Ready=%v Created=%v, want the user still Ready and created", status, got.Status.Created)
+	}
+}
+
+// TestGroupCreateRacingApplyIsNotConflict is the marina race for a Group,
+// without the owner marker: only the reconciler's read of the Group from the
+// API server keeps the record of the create.
+func TestGroupCreateRacingApplyIsNotConflict(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-mark-group-race"
+	setupMarkNamespace(t, ctx, ns)
+
+	group := newMarkGroup(ns, "owner", "projects/race/roles/owner", false)
+	if err := shared.k8sClient.Create(ctx, group); err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	key := client.ObjectKeyFromObject(group)
+	fake := newFakeClient()
+	fake.hideOwnerMarker = true
+	r, recorder := newGroupReconciler(fake, ns)
+	if _, err := reconcileGroup(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (finalizer): %v", err)
+	}
+	beforeCreate := getGroup(t, ctx, key)
+	if _, err := reconcileGroup(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (create): %v", err)
+	}
+	if !getGroup(t, ctx, key).Status.Created {
+		t.Fatalf("status.created not recorded by the create")
+	}
+	drainEvents(recorder)
+
+	stale := getGroup(t, ctx, key)
+	stale.Status = beforeCreate.Status
+	r.Client = staleCache{Client: shared.k8sClient, frozen: map[client.ObjectKey]client.Object{key: stale}}
+	if _, err := reconcileGroup(ctx, r, key); err != nil {
+		t.Fatalf("reconcile after apply: %v", err)
+	}
+	got := getGroup(t, ctx, key)
+	status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady)
+	if status != metav1.ConditionTrue || reason != ReasonCreated {
+		t.Errorf("Ready = (%v, %v), want (True, %s)", status, reason, ReasonCreated)
+	}
+	if !got.Status.Created {
+		t.Errorf("Created=false, want the create kept")
+	}
+	assertNoEvent(t, recorder, ReasonConflict)
+}
+
+// TestUserCreateRacingApplyIsNotConflict is the marina race for a User in a
+// realm whose user profile drops the owner marker, the known limit of the
+// marker for users: only the reconciler's read of the User from the API
+// server keeps the record of the create.
+func TestUserCreateRacingApplyIsNotConflict(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-mark-user-race"
+	setupMarkNamespace(t, ctx, ns)
+
+	user := newMarkUser(ns, "racer", "racer@example.com", false)
+	if err := shared.k8sClient.Create(ctx, user); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	key := client.ObjectKeyFromObject(user)
+	fake := newFakeClient()
+	fake.dropUserAttributes = true
+	r, recorder := newUserReconciler(fake, ns)
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (finalizer): %v", err)
+	}
+	beforeCreate := getUser(t, ctx, key)
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (create): %v", err)
+	}
+	if !getUser(t, ctx, key).Status.Created {
+		t.Fatalf("status.created not recorded by the create")
+	}
+	if got := fake.userAttribute("racer@example.com", keycloak.OwnerUIDAttr); got != "" {
+		t.Fatalf("the realm kept the marker %q; the test needs a realm that drops it", got)
+	}
+	drainEvents(recorder)
+
+	applied := getUser(t, ctx, key)
+	applied.Spec.FirstName = "Racer"
+	if err := shared.k8sClient.Update(ctx, applied); err != nil {
+		t.Fatalf("apply spec: %v", err)
+	}
+	stale := applied.DeepCopy()
+	stale.Status = beforeCreate.Status
+	r.Client = staleCache{Client: shared.k8sClient, frozen: map[client.ObjectKey]client.Object{key: stale}}
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile after apply: %v", err)
+	}
+	got := getUser(t, ctx, key)
+	status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady)
+	if status != metav1.ConditionTrue || reason != ReasonCreated {
+		t.Errorf("Ready = (%v, %v), want (True, %s)", status, reason, ReasonCreated)
+	}
+	if !got.Status.Created {
+		t.Errorf("Created=false, want the create kept")
+	}
+	assertNoEvent(t, recorder, ReasonConflict)
+}
+
+// TestMarkerBackfillFailureKeepsReady: a failure to write the owner marker on
+// an object status already records as created is logged and counted, and the
+// resource stays Ready.
+func TestMarkerBackfillFailureKeepsReady(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-mark-backfill-fail"
+	setupMarkNamespace(t, ctx, ns)
+	fake := newFakeClient()
+	boom := &keycloak.APIError{StatusCode: 500, Method: "PUT", Path: "/x", Message: "boom"}
+
+	kclient := newMarkClient(ns, "c", "backfill-fail-client", false)
+	group := newMarkGroup(ns, "g", "projects/bf/roles/owner", false)
+	user := newMarkUser(ns, "u", "bf@example.com", false)
+	for _, obj := range []client.Object{kclient, group, user} {
+		if err := shared.k8sClient.Create(ctx, obj); err != nil {
+			t.Fatalf("create %s: %v", obj.GetName(), err)
+		}
+	}
+	rc, _ := newClientReconciler(fake, ns)
+	rg, _ := newGroupReconciler(fake, ns)
+	ru, _ := newUserReconciler(fake, ns)
+	ck, gk, uk := client.ObjectKeyFromObject(kclient), client.ObjectKeyFromObject(group), client.ObjectKeyFromObject(user)
+	reconcileClientToSteady(t, ctx, rc, ck)
+	reconcileGroupToSteady(t, ctx, rg, gk)
+	reconcileUserToSteady(t, ctx, ru, uk)
+
+	fake.setClientAttributeDirect("backfill-fail-client", keycloak.OwnerUIDAttr, "")
+	fake.setGroupAttributeDirect(getGroup(t, ctx, gk).Status.GroupID, keycloak.OwnerUIDAttr, "")
+	fake.setUserAttributeDirect("bf@example.com", keycloak.OwnerUIDAttr, "")
+	fake.updateClientErr = boom
+	fake.setGroupAttributeErr = boom
+	fake.setUserAttributeErr = boom
+
+	if _, err := reconcileClient(ctx, rc, ck); err != nil {
+		t.Errorf("client reconcile: %v", err)
+	}
+	if _, err := reconcileGroup(ctx, rg, gk); err != nil {
+		t.Errorf("group reconcile: %v", err)
+	}
+	if _, err := reconcileUser(ctx, ru, uk); err != nil {
+		t.Errorf("user reconcile: %v", err)
+	}
+	for name, conds := range map[string][]metav1.Condition{
+		"Client": getKClient(t, ctx, ck).Status.Conditions,
+		"Group":  getGroup(t, ctx, gk).Status.Conditions,
+		"User":   getUser(t, ctx, uk).Status.Conditions,
+	} {
+		if status, reason, _ := conditionStatus(conds, ConditionReady); status != metav1.ConditionTrue {
+			t.Errorf("%s Ready = (%v, %v), want True after a failed marker write", name, status, reason)
+		}
+	}
+}
+
+// TestUserMarkerDroppedSkipsRealm: once one user of a realm is seen to drop
+// the marker, no other user of that realm gets the marker's
+// read-modify-write.
+func TestUserMarkerDroppedSkipsRealm(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-mark-user-realm"
+	setupMarkNamespace(t, ctx, ns)
+	fake := newFakeClient()
+	fake.dropUserAttributes = true
+	r, _ := newUserReconciler(fake, ns)
+	var keys []client.ObjectKey
+	for _, name := range []string{"one", "two", "three"} {
+		u := newMarkUser(ns, name, name+"@example.com", false)
+		if err := shared.k8sClient.Create(ctx, u); err != nil {
+			t.Fatalf("create user: %v", err)
+		}
+		keys = append(keys, client.ObjectKeyFromObject(u))
+	}
+	for _, key := range keys {
+		reconcileUserToSteady(t, ctx, r, key)
+		if _, err := reconcileUser(ctx, r, key); err != nil {
+			t.Fatalf("reconcile %s: %v", key.Name, err)
+		}
+	}
+	if fake.setUserAttributeCount != 1 {
+		t.Errorf("SetUserAttribute called %d times in a realm that drops the marker, want 1", fake.setUserAttributeCount)
+	}
+}
+
+// TestFinalizerConsultsMarker: deleting a resource whose status write was lost
+// deletes the Keycloak object when it carries this resource's UID, as a
+// created object; leaves a foreign one alone; and with deletionPolicy Orphan
+// leaves it in place.
+func TestFinalizerConsultsMarker(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-mark-finalizer"
+	setupMarkNamespace(t, ctx, ns)
+	fake := newFakeClient()
+	rc, _ := newClientReconciler(fake, ns)
+	rg, _ := newGroupReconciler(fake, ns)
+	ru, _ := newUserReconciler(fake, ns)
+
+	// Created, then the status write lost: the finalizer deletes.
+	kclient := newMarkClient(ns, "lost-c", "lost-del-client", false)
+	group := newMarkGroup(ns, "lost-g", "projects/del/roles/owner", false)
+	user := newMarkUser(ns, "lost-u", "lostdel@example.com", false)
+	// Orphan: kept although marked.
+	orphan := newMarkClient(ns, "orphan-c", "orphan-del-client", false)
+	orphan.Spec.DeletionPolicy = keycloakv1alpha1.DeletionPolicyOrphan
+	for _, obj := range []client.Object{kclient, group, user, orphan} {
+		if err := shared.k8sClient.Create(ctx, obj); err != nil {
+			t.Fatalf("create %s: %v", obj.GetName(), err)
+		}
+	}
+	reconcileClientToSteady(t, ctx, rc, client.ObjectKeyFromObject(kclient))
+	reconcileClientToSteady(t, ctx, rc, client.ObjectKeyFromObject(orphan))
+	reconcileGroupToSteady(t, ctx, rg, client.ObjectKeyFromObject(group))
+	reconcileUserToSteady(t, ctx, ru, client.ObjectKeyFromObject(user))
+	loseStatus(t, ctx, kclient, func() { kclient.Status = keycloakv1alpha1.ClientStatus{} })
+	loseStatus(t, ctx, orphan, func() { orphan.Status = keycloakv1alpha1.ClientStatus{} })
+	loseStatus(t, ctx, group, func() { group.Status = keycloakv1alpha1.GroupStatus{} })
+	loseStatus(t, ctx, user, func() { user.Status = keycloakv1alpha1.UserStatus{} })
+
+	// Foreign: a Conflict resource whose object carries another UID.
+	fake.seedClient("foreign-del-client", "foreign-del-uuid")
+	fake.setClientAttributeDirect("foreign-del-client", keycloak.OwnerUIDAttr, "uid-of-an-earlier-resource")
+	foreign := newMarkClient(ns, "foreign-c", "foreign-del-client", false)
+	if err := shared.k8sClient.Create(ctx, foreign); err != nil {
+		t.Fatalf("create foreign: %v", err)
+	}
+	reconcileClientToSteady(t, ctx, rc, client.ObjectKeyFromObject(foreign))
+
+	for _, obj := range []client.Object{kclient, orphan, foreign, group, user} {
+		if err := shared.k8sClient.Delete(ctx, obj); err != nil {
+			t.Fatalf("delete %s: %v", obj.GetName(), err)
+		}
+	}
+	for _, c := range []*keycloakv1alpha1.Client{kclient, orphan, foreign} {
+		if _, err := reconcileClient(ctx, rc, client.ObjectKeyFromObject(c)); err != nil {
+			t.Fatalf("finalize %s: %v", c.Name, err)
+		}
+	}
+	if _, err := reconcileGroup(ctx, rg, client.ObjectKeyFromObject(group)); err != nil {
+		t.Fatalf("finalize group: %v", err)
+	}
+	if _, err := reconcileUser(ctx, ru, client.ObjectKeyFromObject(user)); err != nil {
+		t.Fatalf("finalize user: %v", err)
+	}
+
+	if fake.clientExists("lost-del-client") {
+		t.Errorf("marked client with lost status was not deleted")
+	}
+	if fake.groupExists("projects/del/roles/owner") {
+		t.Errorf("marked group with lost status was not deleted")
+	}
+	if fake.userExists("lostdel@example.com") {
+		t.Errorf("marked user with lost status was not deleted")
+	}
+	if !fake.clientExists("orphan-del-client") {
+		t.Errorf("deletionPolicy Orphan client was deleted")
+	}
+	if !fake.clientExists("foreign-del-client") {
+		t.Errorf("foreign client was deleted")
+	}
+	for _, obj := range []client.Object{kclient, orphan, foreign, group, user} {
+		if err := shared.k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj); err == nil {
+			t.Errorf("%s still present; finalizer not removed", obj.GetName())
+		}
+	}
+}
+
+// TestFinalizerWithoutInstanceReleases: when the Instance no longer resolves,
+// the marker cannot be read, and a resource with no record of a create is
+// released without touching Keycloak, as before the marker existed.
+func TestFinalizerWithoutInstanceReleases(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-mark-finalizer-noinst"
+	setupMarkNamespace(t, ctx, ns)
+	fake := newFakeClient()
+	rc, _ := newClientReconciler(fake, ns)
+	kclient := newMarkClient(ns, "c", "noinst-client", false)
+	if err := shared.k8sClient.Create(ctx, kclient); err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	key := client.ObjectKeyFromObject(kclient)
+	reconcileClientToSteady(t, ctx, rc, key)
+	loseStatus(t, ctx, kclient, func() { kclient.Status = keycloakv1alpha1.ClientStatus{} })
+	inst := &keycloakv1alpha1.Instance{}
+	if err := shared.k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "kc"}, inst); err != nil {
+		t.Fatalf("get instance: %v", err)
+	}
+	if err := shared.k8sClient.Delete(ctx, inst); err != nil {
+		t.Fatalf("delete instance: %v", err)
+	}
+	if err := shared.k8sClient.Delete(ctx, getKClient(t, ctx, key)); err != nil {
+		t.Fatalf("delete client: %v", err)
+	}
+	fake.resetCalls()
+	if _, err := reconcileClient(ctx, rc, key); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+	if !fake.clientExists("noinst-client") {
+		t.Errorf("client deleted although the instance does not resolve")
+	}
+	if n := fake.callCount(); n != 0 {
+		t.Errorf("Keycloak calls = %v, want none", fake.calls)
+	}
+	if err := shared.k8sClient.Get(ctx, key, &keycloakv1alpha1.Client{}); err == nil {
+		t.Errorf("client still present; finalizer not removed")
 	}
 }

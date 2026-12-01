@@ -236,7 +236,11 @@ type UserStatus struct {
 	// also carries the attribute holos.run/owner-uid set to this resource's UID,
 	// where the realm's user profile keeps unmanaged attributes, so the record of
 	// the create survives a lost status write: a user with that attribute is
-	// treated as created by this resource, and one carrying another UID is not.
+	// treated as created by this resource, including by the finalizer, and one
+	// carrying another UID is not.
+	// A realm whose user profile neither declares holos.run/owner-uid nor
+	// enables unmanaged attributes (the Keycloak default) drops it; the record of
+	// the create then rests on this status alone.
 	//
 	// +optional
 	Created bool `json:"created,omitempty"`

@@ -101,6 +101,14 @@ type fakeClient struct {
 	dropUserAttributes bool
 	// setUserAttributeCount counts SetUserAttribute calls.
 	setUserAttributeCount int
+	// setUserAttributeErr / setGroupAttributeErr, when non-nil, are returned
+	// by SetUserAttribute / SetGroupAttribute.
+	setUserAttributeErr  error
+	setGroupAttributeErr error
+	// hideOwnerMarker leaves OwnerUIDAttr out of every client, group and user
+	// the fake returns, so a test exercises the reconcilers without the owner
+	// marker: only their reads of the resource can keep the record of a create.
+	hideOwnerMarker bool
 	// createUserCount counts CreateUser calls, so a test asserts a present user is
 	// reused rather than duplicated (no second create).
 	createUserCount int
@@ -277,7 +285,11 @@ func (f *fakeClient) GetGroup(ctx context.Context, id string) (*keycloak.Group, 
 	f.record("GetGroup:" + id)
 	for path, groupID := range f.groups {
 		if groupID == id {
-			return &keycloak.Group{ID: id, Path: path, Attributes: maps.Clone(f.groupAttrs[id])}, nil
+			attrs := maps.Clone(f.groupAttrs[id])
+			if f.hideOwnerMarker {
+				delete(attrs, keycloak.OwnerUIDAttr)
+			}
+			return &keycloak.Group{ID: id, Path: path, Attributes: attrs}, nil
 		}
 	}
 	return nil, notFoundErr("/groups/" + id)
@@ -289,6 +301,9 @@ func (f *fakeClient) SetGroupAttribute(ctx context.Context, groupID, key, value 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("SetGroupAttribute:" + groupID + "/" + key)
+	if f.setGroupAttributeErr != nil {
+		return f.setGroupAttributeErr
+	}
 	if !f.groupIDExists(groupID) {
 		return notFoundErr("/groups/" + groupID)
 	}
@@ -365,6 +380,10 @@ func (f *fakeClient) FindClientByClientID(ctx context.Context, clientID string) 
 		cp := existing
 		cp.ID = id
 		cp.ClientID = clientID
+		if f.hideOwnerMarker && cp.Attributes != nil {
+			cp.Attributes = maps.Clone(cp.Attributes)
+			delete(cp.Attributes, keycloak.OwnerUIDAttr)
+		}
 		return &cp, nil
 	}
 	return &keycloak.OIDCClient{ID: id, ClientID: clientID}, nil
@@ -608,6 +627,9 @@ func (f *fakeClient) FindUserByEmail(ctx context.Context, email string) (*keyclo
 	}
 	cp := *u
 	cp.Attributes = maps.Clone(u.Attributes)
+	if f.hideOwnerMarker {
+		delete(cp.Attributes, keycloak.OwnerUIDAttr)
+	}
 	return &cp, nil
 }
 
@@ -808,6 +830,9 @@ func (f *fakeClient) SetUserAttribute(ctx context.Context, userID, key, value st
 	defer f.mu.Unlock()
 	f.record("SetUserAttribute:" + userID + "/" + key)
 	f.setUserAttributeCount++
+	if f.setUserAttributeErr != nil {
+		return false, f.setUserAttributeErr
+	}
 	for _, u := range f.users {
 		if u.ID != userID {
 			continue

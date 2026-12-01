@@ -177,8 +177,8 @@ type GroupStatus struct {
 	// Created is true, never an adopted group. A group this resource creates also
 	// carries the attribute holos.run/owner-uid set to this resource's UID, so
 	// the record of the create survives a lost status write: a group with that
-	// attribute is treated as created by this resource, and one carrying another
-	// UID is not.
+	// attribute is treated as created by this resource, including by the
+	// finalizer, and one carrying another UID is not.
 	//
 	// +optional
 	Created bool `json:"created,omitempty"`

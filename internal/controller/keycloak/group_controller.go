@@ -297,11 +297,15 @@ func (r *GroupReconciler) reconcileExisting(ctx context.Context, logger logr.Log
 		if group.Status.Created && !marked {
 			// A group created before the marker existed, or whose marker was
 			// removed out of band. The marker records ownership, not declared
-			// state, so writing it is not stamped as a mutation.
+			// state, so writing it is not stamped as a mutation, and a failure
+			// to write it is logged and counted but does not make the resource
+			// unready: status still records the create, and the next reconcile
+			// tries again.
 			err := kc.SetGroupAttribute(ctx, groupID, keycloak.OwnerUIDAttr, string(group.UID))
 			recordKeycloakAPI(opSetGroupAttribute, err)
 			if err != nil {
-				return r.fail(ctx, group, fmt.Errorf("marking Keycloak group %q as created by this resource: %w", group.Spec.Path, err))
+				logger.Error(err, "marking Keycloak group as created by this resource",
+					"path", group.Spec.Path, "attribute", keycloak.OwnerUIDAttr)
 			}
 		}
 		reason, message := ReasonCreated, fmt.Sprintf("reconciled Keycloak group %q", group.Spec.Path)
@@ -967,6 +971,9 @@ func (r *GroupReconciler) reconcileDelete(ctx context.Context, logger logr.Logge
 		return r.removeFinalizer(ctx, group)
 	}
 
+	// A Group with no record of a create or adoption first consults the owner
+	// marker, in case the status write that recorded its create was lost
+	// (deleteIfMarked); it never waits on an instance that does not resolve.
 	// Drop the finalizer immediately whenever there is no Keycloak-side cleanup to
 	// do, rather than resolving a Ready instance + credential (which would fail
 	// forever and strand the CR undeletable). Nothing needs cleanup when:
@@ -979,6 +986,9 @@ func (r *GroupReconciler) reconcileDelete(ctx context.Context, logger logr.Logge
 	noManaged := len(group.Status.ManagedClientRoles) == 0 && len(group.Status.ManagedCustodians) == 0
 	deleteAdopted := group.Spec.DeletionPolicy == keycloakv1alpha1.DeletionPolicyDelete && group.Status.Adopted
 	if !group.Status.Created && !deleteAdopted && noManaged {
+		if !group.Status.Adopted {
+			return r.deleteIfMarked(ctx, group)
+		}
 		return r.removeFinalizer(ctx, group)
 	}
 
@@ -1068,6 +1078,54 @@ func (r *GroupReconciler) reconcileDelete(ctx context.Context, logger logr.Logge
 
 	r.Recorder.Event(group, corev1.EventTypeNormal, "Deleted",
 		fmt.Sprintf("deleted Keycloak group %q", group.Spec.Path))
+	return r.removeFinalizer(ctx, group)
+}
+
+// deleteIfMarked runs the finalizer of a Group whose status records neither a
+// create nor an adoption and no managed roles or custodians: never
+// provisioned, in Conflict, or a create whose status write was lost. When the
+// Keycloak group at the path carries this resource's UID in OwnerUIDAttr, this
+// resource created it, and it is deleted as a created group. Any other group is
+// left alone. When the Instance or credential does not resolve, the marker
+// cannot be read and the finalizer is dropped without touching Keycloak, as
+// before the marker existed.
+func (r *GroupReconciler) deleteIfMarked(ctx context.Context, group *keycloakv1alpha1.Group) (ctrl.Result, error) {
+	cleanup, err := resolveMarkerCleanup(ctx, r.Client, r.APIReader, r.Namespace, "Group", group, group.Spec.InstanceRef)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if cleanup == nil {
+		return r.removeFinalizer(ctx, group)
+	}
+	kc := r.NewClient(cleanup.cred, cleanup.instance.Spec.URL, cleanup.instance.Spec.Realm, cleanup.instance.Spec.CABundle)
+	byPath, err := kc.GetGroupByPath(ctx, group.Spec.Path)
+	recordKeycloakAPI(opGetGroupByPath, ignoreNotFound(err))
+	if keycloak.IsNotFound(err) {
+		return r.removeFinalizer(ctx, group)
+	}
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("reading Keycloak group %q before cleanup: %w", group.Spec.Path, err)
+	}
+	current, err := kc.GetGroup(ctx, byPath.ID)
+	recordKeycloakAPI(opGetGroup, ignoreNotFound(err))
+	if keycloak.IsNotFound(err) {
+		return r.removeFinalizer(ctx, group)
+	}
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("reading Keycloak group %q before cleanup: %w", group.Spec.Path, err)
+	}
+	if keycloak.AttributeValue(current.Attributes, keycloak.OwnerUIDAttr) != string(group.UID) {
+		return r.removeFinalizer(ctx, group)
+	}
+	delErr := kc.DeleteGroup(ctx, current.ID)
+	recordKeycloakAPI(opDeleteGroup, ignoreNotFound(delErr))
+	if delErr != nil && !keycloak.IsNotFound(delErr) {
+		r.Recorder.Event(group, corev1.EventTypeWarning, ReasonKeycloakError,
+			fmt.Sprintf("deleting Keycloak group %q: %v", group.Spec.Path, delErr))
+		return ctrl.Result{}, fmt.Errorf("deleting Keycloak group %q: %w", group.Spec.Path, delErr)
+	}
+	r.Recorder.Event(group, corev1.EventTypeNormal, "Deleted",
+		fmt.Sprintf("deleted Keycloak group %q, which carries this resource's %s attribute", group.Spec.Path, keycloak.OwnerUIDAttr))
 	return r.removeFinalizer(ctx, group)
 }
 
