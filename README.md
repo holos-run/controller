@@ -82,6 +82,23 @@ example, partial import checks only `manage-realm` and can import a user who
 holds `realm-admin`), so treat the controller's credential as a realm
 administrator of every realm where it manages custodians.
 
+### Owner marker
+
+A Keycloak client, group or user that a `Client`, `Group` or `User` creates
+carries the attribute `holos.run/owner-uid` set to the resource's UID. It keeps
+the record of the create when the status write that holds it is lost: a
+reconcile that finds the object without `status.created` claims it, and its
+finalizer deletes it, only when the attribute holds the resource's own UID. An
+adopted object is never marked, and an object carrying another UID is still a
+Conflict unless `spec.adopt`.
+
+**Users.** Keycloak 24 and later drop a user attribute that the realm's user
+profile does not declare, unless the realm enables unmanaged attributes, and
+neither is the default. In such a realm users carry no marker, and the record
+of a `User`'s create rests on its status alone. To keep it, set the realm's
+user profile `unmanagedAttributePolicy` to `ADMIN_EDIT` or `ADMIN_VIEW`, or
+declare `holos.run/owner-uid` as an attribute only admins can view and edit.
+
 ## Install
 
 The CRDs and the manager are kustomize bases:

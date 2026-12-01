@@ -139,8 +139,11 @@ func (r *ClientReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res
 	logger := log.FromContext(ctx)
 	defer func() { recordReconcile(kindClient, retErr) }()
 
+	// Read the resource from the API server, not the cache: a cached copy can
+	// lag the status the previous reconcile wrote, and a status computed from it
+	// would overwrite that write, losing status.created.
 	kclient := &keycloakv1alpha1.Client{}
-	if err := r.Get(ctx, req.NamespacedName, kclient); err != nil {
+	if err := r.APIReader.Get(ctx, req.NamespacedName, kclient); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -229,6 +232,14 @@ func (r *ClientReconciler) reconcileCreate(ctx context.Context, logger logr.Logg
 // seizure. Otherwise it adopts (spec.adopt) and converges, or records a terminal
 // Conflict without touching the foreign client.
 func (r *ClientReconciler) reconcileExisting(ctx context.Context, logger logr.Logger, kc ClientClient, kclient *keycloakv1alpha1.Client, existing *keycloak.OIDCClient) (ctrl.Result, error) {
+	if !kclient.Status.Created && !kclient.Status.Adopted && existing.Attributes[keycloak.OwnerUIDAttr] == string(kclient.UID) {
+		// The client carries this resource's UID: this resource created it, and
+		// the status write that recorded the create was lost. Claim it as created.
+		kclient.Status.Created = true
+		kclient.Status.ClientUUID = existing.ID
+		return r.convergeThenSucceed(ctx, logger, kc, kclient, existing.ID, existing, false, ReasonCreated,
+			fmt.Sprintf("reconciled Keycloak client %q, which carries this resource's %s attribute", kclient.Spec.ClientID, keycloak.OwnerUIDAttr))
+	}
 	if kclient.Status.Created || kclient.Status.Adopted {
 		if kclient.Status.ClientUUID != "" && kclient.Status.ClientUUID != existing.ID {
 			message := fmt.Sprintf("Keycloak client %q now has UUID %q but this resource provisioned UUID %q; the client was replaced out of band and is not reconciled or deleted", kclient.Spec.ClientID, existing.ID, kclient.Status.ClientUUID)
@@ -285,6 +296,7 @@ func (r *ClientReconciler) convergeThenSucceed(ctx context.Context, logger logr.
 	if err := r.deliverClientSecret(ctx, kc, kclient, clientUUID); err != nil {
 		return r.fail(ctx, kclient, err)
 	}
+	r.ensureOwnerMarker(ctx, kc, kclient, clientUUID, existing)
 	if created || updated {
 		r.stampMutation(kclient)
 	}
@@ -329,10 +341,33 @@ func (r *ClientReconciler) desiredClient(kclient *keycloakv1alpha1.Client) keycl
 	c.StandardFlowEnabled = &standard
 	c.FullScopeAllowed = &fullScope
 	set, _ := tokenAttributes(kclient)
-	if len(set) > 0 {
-		c.Attributes = set
-	}
+	// The owner marker goes in the create itself, so the client never exists
+	// without the record that this resource created it.
+	set[keycloak.OwnerUIDAttr] = string(kclient.UID)
+	c.Attributes = set
 	return c
+}
+
+// ensureOwnerMarker writes the OwnerUIDAttr attribute on a client this resource
+// created when the client lacks it: a client created before the marker
+// existed, or one whose attribute was removed out of band. An adopted client is
+// never marked. existing is the client as read, or nil when this reconcile just
+// created it with the marker. The marker records ownership, not declared state,
+// so writing it is not stamped as a mutation, and a failure to write it is
+// logged and counted but does not make the resource unready: status still
+// records the create, and the next reconcile tries again.
+func (r *ClientReconciler) ensureOwnerMarker(ctx context.Context, kc ClientClient, kclient *keycloakv1alpha1.Client, clientUUID string, existing *keycloak.OIDCClient) {
+	if !kclient.Status.Created || existing == nil || existing.Attributes[keycloak.OwnerUIDAttr] == string(kclient.UID) {
+		return
+	}
+	err := kc.UpdateClientFields(ctx, clientUUID, keycloak.ClientFields{
+		Attributes: map[string]string{keycloak.OwnerUIDAttr: string(kclient.UID)},
+	})
+	recordKeycloakAPI(opSetClientOwnerMarker, err)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "marking Keycloak client as created by this resource",
+			"clientId", kclient.Spec.ClientID, "attribute", keycloak.OwnerUIDAttr)
+	}
 }
 
 // standardFlow is spec.standardFlow, on when omitted.
@@ -625,9 +660,14 @@ func (r *ClientReconciler) reconcileDelete(ctx context.Context, logger logr.Logg
 	// deletionPolicy Delete, needs a Keycloak-side delete. Other adopted or
 	// never-created clients (rejected, blocked, conflict, or merely claimed) have
 	// no client this CR owns to delete — drop the finalizer immediately rather than
-	// resolving an instance + credential that may never resolve.
+	// resolving an instance + credential that may never resolve. A Client with
+	// no record of a create or adoption first consults the owner marker, in case
+	// the status write that recorded its create was lost (deleteIfMarked).
 	deleteAdopted := kclient.Spec.DeletionPolicy == keycloakv1alpha1.DeletionPolicyDelete && kclient.Status.Adopted
 	if !kclient.Status.Created && !deleteAdopted {
+		if !kclient.Status.Adopted {
+			return r.deleteIfMarked(ctx, kclient)
+		}
 		return r.removeFinalizer(ctx, kclient)
 	}
 
@@ -681,6 +721,42 @@ func (r *ClientReconciler) reconcileDelete(ctx context.Context, logger logr.Logg
 
 	r.Recorder.Event(kclient, corev1.EventTypeNormal, "Deleted",
 		fmt.Sprintf("deleted Keycloak client %q", kclient.Spec.ClientID))
+	return r.removeFinalizer(ctx, kclient)
+}
+
+// deleteIfMarked runs the finalizer of a Client whose status records neither a
+// create nor an adoption: never provisioned, in Conflict, or a create whose
+// status write was lost. When the Keycloak client at the clientId carries this
+// resource's UID in OwnerUIDAttr, this resource created it, and it is deleted
+// as a created client. Any other client is left alone. When the Instance or
+// credential does not resolve, the marker cannot be read and the finalizer is
+// dropped without touching Keycloak, as before the marker existed.
+func (r *ClientReconciler) deleteIfMarked(ctx context.Context, kclient *keycloakv1alpha1.Client) (ctrl.Result, error) {
+	cleanup, err := resolveMarkerCleanup(ctx, r.Client, r.APIReader, r.Namespace, "Client", kclient, kclient.Spec.InstanceRef)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if cleanup == nil {
+		return r.removeFinalizer(ctx, kclient)
+	}
+	kc := r.NewClient(cleanup.cred, cleanup.instance.Spec.URL, cleanup.instance.Spec.Realm, cleanup.instance.Spec.CABundle)
+	current, err := kc.FindClientByClientID(ctx, kclient.Spec.ClientID)
+	recordKeycloakAPI(opFindClientByClientID, err)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("reading Keycloak client %q before cleanup: %w", kclient.Spec.ClientID, err)
+	}
+	if current == nil || current.Attributes[keycloak.OwnerUIDAttr] != string(kclient.UID) {
+		return r.removeFinalizer(ctx, kclient)
+	}
+	delErr := kc.DeleteClient(ctx, current.ID)
+	recordKeycloakAPI(opDeleteClient, ignoreNotFound(delErr))
+	if delErr != nil && !keycloak.IsNotFound(delErr) {
+		r.Recorder.Event(kclient, corev1.EventTypeWarning, ReasonKeycloakError,
+			fmt.Sprintf("deleting Keycloak client %q: %v", kclient.Spec.ClientID, delErr))
+		return ctrl.Result{}, fmt.Errorf("deleting Keycloak client %q: %w", kclient.Spec.ClientID, delErr)
+	}
+	r.Recorder.Event(kclient, corev1.EventTypeNormal, "Deleted",
+		fmt.Sprintf("deleted Keycloak client %q, which carries this resource's %s attribute", kclient.Spec.ClientID, keycloak.OwnerUIDAttr))
 	return r.removeFinalizer(ctx, kclient)
 }
 
@@ -821,7 +897,7 @@ func (r *ClientReconciler) removeFinalizer(ctx context.Context, kclient *keycloa
 func (r *ClientReconciler) updateStatus(ctx context.Context, kclient *keycloakv1alpha1.Client) error {
 	base := kclient.DeepCopy()
 	kclient.Status.ObservedGeneration = kclient.Generation
-	return ctrlshared.PatchStatus(ctx, r.Client, base, kclient, "Client")
+	return ctrlshared.PatchStatusFrom(ctx, r.APIReader, r.Client, base, kclient, "Client")
 }
 
 // SetupWithManager wires the reconciler into the manager.

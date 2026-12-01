@@ -356,7 +356,7 @@ func (r *OrganizationReconciler) revokeRobotToken(ctx context.Context, qc OrgCli
 func (r *OrganizationReconciler) persistStatus(ctx context.Context, org *quayv1alpha1.Organization) error {
 	base := org.DeepCopy()
 	org.Status.ManagedTeams = normalizeManagedTeams(org.Status.ManagedTeams)
-	return ctrlshared.PatchStatus(ctx, r.Client, base, org, "Organization")
+	return ctrlshared.PatchStatusFrom(ctx, r.APIReader, r.Client, base, org, "Organization")
 }
 
 // markRobotUnknown sets a True RobotReady to Unknown on a reconcile that

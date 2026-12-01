@@ -48,6 +48,8 @@ const (
 	opGetGroupByPath        = "get_group_by_path"
 	opEnsureGroupByPath     = "ensure_group_by_path"
 	opDeleteGroup           = "delete_group"
+	opGetGroup              = "get_group"
+	opSetGroupAttribute     = "set_group_attribute"
 	opFindClientByClientID  = "find_client_by_client_id"
 	opGetClientRole         = "get_client_role"
 	opListGroupClientRoles  = "list_group_client_roles"
@@ -70,6 +72,7 @@ const (
 	opListFederatedIDs    = "list_federated_identities"
 	opSetUserPassword     = "set_user_password"
 	opSetUserNames        = "set_user_names"
+	opSetUserAttribute    = "set_user_attribute"
 
 	// Client reconciler operations.
 	opCreateClient           = "create_client"
@@ -80,6 +83,7 @@ const (
 	opEnsureClientRoleMapper = "ensure_client_role_mapper"
 	opEnsureAudienceMapper   = "ensure_audience_mapper"
 	opDeleteAudienceMapper   = "delete_audience_mapper"
+	opSetClientOwnerMarker   = "set_client_owner_marker"
 )
 
 var (

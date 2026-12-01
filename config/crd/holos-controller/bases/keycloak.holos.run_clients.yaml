@@ -417,7 +417,11 @@ spec:
                   Created records whether this CR created the Keycloak client (true) versus
                   adopted a pre-existing client of the same clientId (false). The finalizer
                   deletes the Keycloak client only when Created is true; an adopted client is
-                  released, never deleted.
+                  released, never deleted. A client this resource creates also carries the
+                  attribute holos.run/owner-uid set to this resource's UID, so the record of
+                  the create survives a lost status write: a client with that attribute is
+                  treated as created by this resource, including by the finalizer, and one
+                  carrying another UID is not.
                 type: boolean
               lastDriftTime:
                 description: |-

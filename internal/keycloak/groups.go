@@ -20,13 +20,18 @@ type Group struct {
 	// SubGroups are the group's immediate children, populated by GetGroup (the
 	// single-group endpoint embeds children) but not by group-by-path.
 	SubGroups []Group `json:"subGroups,omitempty"`
+	// Attributes are the group's attributes, each key holding a list of values.
+	// GetGroup returns them; the controller reads OwnerUIDAttr from them.
+	Attributes map[string][]string `json:"attributes,omitempty"`
 }
 
 // createGroupRequest is the body for POST .../groups and
 // POST .../groups/{parentId}/children. Keycloak's GroupRepresentation accepts
-// more, but only the leaf name is needed to create a node.
+// more; the controller sends the leaf name and, for the leaf a claim-model
+// reconciler creates, its attributes.
 type createGroupRequest struct {
-	Name string `json:"name"`
+	Name       string              `json:"name"`
+	Attributes map[string][]string `json:"attributes,omitempty"`
 }
 
 // normalizePath ensures a group path has exactly one leading slash and no
@@ -84,7 +89,11 @@ func (c *Client) GetGroup(ctx context.Context, id string) (*Group, error) {
 // callers can treat a re-run as idempotent (use EnsureGroupByPath for the
 // idempotent convenience).
 func (c *Client) CreateTopLevelGroup(ctx context.Context, name string) (string, error) {
-	return c.doCreate(ctx, c.adminPath("/groups"), createGroupRequest{Name: name})
+	return c.createTopLevelGroup(ctx, name, nil)
+}
+
+func (c *Client) createTopLevelGroup(ctx context.Context, name string, attrs map[string][]string) (string, error) {
+	return c.doCreate(ctx, c.adminPath("/groups"), createGroupRequest{Name: name, Attributes: attrs})
 }
 
 // CreateChildGroup creates a child group named name under the parent group
@@ -93,8 +102,12 @@ func (c *Client) CreateTopLevelGroup(ctx context.Context, name string) (string, 
 // UUID. An already-existing child is surfaced as an *APIError reporting
 // IsConflict.
 func (c *Client) CreateChildGroup(ctx context.Context, parentID, name string) (string, error) {
+	return c.createChildGroup(ctx, parentID, name, nil)
+}
+
+func (c *Client) createChildGroup(ctx context.Context, parentID, name string, attrs map[string][]string) (string, error) {
 	path := c.adminPath("/groups/" + url.PathEscape(parentID) + "/children")
-	return c.doCreate(ctx, path, createGroupRequest{Name: name})
+	return c.doCreate(ctx, path, createGroupRequest{Name: name, Attributes: attrs})
 }
 
 // DeleteGroup deletes the group identified by id via
@@ -152,6 +165,15 @@ func (c *Client) EnsureGroupByPath(ctx context.Context, path string) (string, er
 // existence, no 409 conflict). A leaf that already existed at entry, or whose
 // create lost a 409 race, reports created=false.
 func (c *Client) EnsureGroupByPathCreated(ctx context.Context, path string) (string, bool, error) {
+	return c.EnsureGroupByPathCreatedWithAttributes(ctx, path, nil)
+}
+
+// EnsureGroupByPathCreatedWithAttributes is EnsureGroupByPathCreated that
+// creates the leaf, when it creates it, with leafAttributes in the same request,
+// so the attributes (notably OwnerUIDAttr) are on the group from the moment it
+// exists. Ancestors are created without attributes, and a leaf that already
+// existed is left as it is.
+func (c *Client) EnsureGroupByPathCreatedWithAttributes(ctx context.Context, path string, leafAttributes map[string][]string) (string, bool, error) {
 	normalized := normalizePath(path)
 	if normalized == "" {
 		return "", false, &APIError{StatusCode: http.StatusBadRequest, Method: http.MethodPost, Path: "groups", Message: "empty group path"}
@@ -183,7 +205,11 @@ func (c *Client) EnsureGroupByPathCreated(ctx context.Context, path string) (str
 		// re-resolving it. Also re-resolve when the create succeeds but returns
 		// no id (a 2xx without a Location header), so a follow-up child create
 		// never runs with an empty parentID.
-		id, err := c.createGroupNode(ctx, i, parentID, seg)
+		var attrs map[string][]string
+		if isLeaf {
+			attrs = leafAttributes
+		}
+		id, err := c.createGroupNode(ctx, i, parentID, seg, attrs)
 		switch {
 		case err == nil:
 			if isLeaf {
@@ -209,9 +235,9 @@ func (c *Client) EnsureGroupByPathCreated(ctx context.Context, path string) (str
 
 // createGroupNode creates one segment of a path walk: a top-level group when it
 // is the first segment (index 0, no parent), otherwise a child under parentID.
-func (c *Client) createGroupNode(ctx context.Context, index int, parentID, name string) (string, error) {
+func (c *Client) createGroupNode(ctx context.Context, index int, parentID, name string, attrs map[string][]string) (string, error) {
 	if index == 0 {
-		return c.CreateTopLevelGroup(ctx, name)
+		return c.createTopLevelGroup(ctx, name, attrs)
 	}
-	return c.CreateChildGroup(ctx, parentID, name)
+	return c.createChildGroup(ctx, parentID, name, attrs)
 }

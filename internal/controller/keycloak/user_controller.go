@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -74,6 +75,11 @@ type UserClient interface {
 	// SetUserNames sets the non-empty first and last name on the user, leaving
 	// every other field of the Keycloak user as it is.
 	SetUserNames(ctx context.Context, userID string, names keycloak.UserNames) error
+
+	// SetUserAttribute sets one attribute of the user, keeping its others, and
+	// reports whether Keycloak stored it: a realm whose user profile neither
+	// declares the attribute nor enables unmanaged attributes drops it.
+	SetUserAttribute(ctx context.Context, userID, key, value string) (bool, error)
 }
 
 // UserClientFactory builds a UserClient from a resolved Keycloak credential, the
@@ -111,6 +117,11 @@ type UserReconciler struct {
 	// NewClient builds the Keycloak client from a resolved credential. Defaults to
 	// NewUserClient; tests override it with a fake factory.
 	NewClient UserClientFactory
+
+	// markerDropped holds each realm (realmKey) seen to drop the OwnerUIDAttr
+	// marker the reconciler wrote on a user, so no user of that realm gets the
+	// marker's read-modify-write again while this process runs.
+	markerDropped sync.Map
 }
 
 // Reconcile drives a User toward its desired state: fetch CR → ensure
@@ -122,8 +133,11 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 	logger := log.FromContext(ctx)
 	defer func() { recordReconcile(kindUser, retErr) }()
 
+	// Read the resource from the API server, not the cache: a cached copy can
+	// lag the status the previous reconcile wrote, and a status computed from it
+	// would overwrite that write, losing status.created.
 	user := &keycloakv1alpha1.User{}
-	if err := r.Get(ctx, req.NamespacedName, user); err != nil {
+	if err := r.APIReader.Get(ctx, req.NamespacedName, user); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -176,16 +190,16 @@ func (r *UserReconciler) reconcileNormal(ctx context.Context, logger logr.Logger
 		return r.fail(ctx, user, fmt.Errorf("looking up Keycloak user by email %q: %w", user.Spec.Email, findErr))
 	}
 	if existing == nil {
-		return r.reconcileCreate(ctx, logger, kc, user, pw)
+		return r.reconcileCreate(ctx, logger, kc, realmKey(instance), user, pw)
 	}
-	return r.reconcileExisting(ctx, logger, kc, user, existing, pw)
+	return r.reconcileExisting(ctx, logger, kc, realmKey(instance), user, existing, pw)
 }
 
 // reconcileCreate provisions the user when the email lookup reported it absent.
 // CreateUser tolerates a 409 (a concurrent actor created the same email in the
 // race window after the lookup): on that conflict the user is re-resolved and
 // re-evaluated against the claim model rather than silently seized.
-func (r *UserReconciler) reconcileCreate(ctx context.Context, logger logr.Logger, kc UserClient, user *keycloakv1alpha1.User, pw *desiredPassword) (ctrl.Result, error) {
+func (r *UserReconciler) reconcileCreate(ctx context.Context, logger logr.Logger, kc UserClient, realm string, user *keycloakv1alpha1.User, pw *desiredPassword) (ctrl.Result, error) {
 	userID, err := kc.CreateUser(ctx, r.desiredUser(user))
 	recordKeycloakAPI(opCreateUser, ignoreConflict(err))
 	if keycloak.IsConflict(err) {
@@ -199,7 +213,7 @@ func (r *UserReconciler) reconcileCreate(ctx context.Context, logger logr.Logger
 		if existing == nil {
 			return r.fail(ctx, user, fmt.Errorf("conflict creating Keycloak user %q but no such user is present", user.Spec.Email))
 		}
-		return r.reconcileExisting(ctx, logger, kc, user, existing, pw)
+		return r.reconcileExisting(ctx, logger, kc, realm, user, existing, pw)
 	}
 	if err != nil {
 		return r.fail(ctx, user, fmt.Errorf("creating Keycloak user %q: %w", user.Spec.Email, err))
@@ -219,10 +233,23 @@ func (r *UserReconciler) reconcileCreate(ctx context.Context, logger logr.Logger
 // still matches status.UserID — a mismatch means the original was deleted and a
 // foreign user recreated for the same email, a Conflict rather than a silent
 // seizure. Otherwise it adopts (spec.adopt) or records a terminal Conflict.
-func (r *UserReconciler) reconcileExisting(ctx context.Context, logger logr.Logger, kc UserClient, user *keycloakv1alpha1.User, existing *keycloak.User, pw *desiredPassword) (ctrl.Result, error) {
+func (r *UserReconciler) reconcileExisting(ctx context.Context, logger logr.Logger, kc UserClient, realm string, user *keycloakv1alpha1.User, existing *keycloak.User, pw *desiredPassword) (ctrl.Result, error) {
+	marked := keycloak.AttributeValue(existing.Attributes, keycloak.OwnerUIDAttr) == string(user.UID)
+	if !user.Status.Created && !user.Status.Adopted && marked {
+		// The user carries this resource's UID: this resource created it, and
+		// the status write that recorded the create was lost. Claim it as
+		// created.
+		user.Status.Created = true
+		user.Status.UserID = existing.ID
+		return r.reconcileSideEffectsThenSucceed(ctx, logger, kc, user, existing.ID, existing, pw, ReasonCreated,
+			fmt.Sprintf("reconciled Keycloak user %q, which carries this resource's %s attribute", user.Spec.Email, keycloak.OwnerUIDAttr))
+	}
 	if user.Status.Created || user.Status.Adopted {
 		if user.Status.UserID != "" && user.Status.UserID != existing.ID {
 			return r.userReplaced(ctx, logger, user, existing.ID)
+		}
+		if user.Status.Created && !marked {
+			r.ensureOwnerMarker(ctx, kc, realm, user, existing.ID)
 		}
 		user.Status.UserID = existing.ID
 		reason := ReasonCreated
@@ -246,6 +273,34 @@ func (r *UserReconciler) reconcileExisting(ctx context.Context, logger logr.Logg
 	return r.recordConflict(ctx, logger, user, message)
 }
 
+// ensureOwnerMarker writes the OwnerUIDAttr marker on a user this resource
+// created that lacks it: a user created before the marker existed, one whose
+// marker was removed out of band, or one in a realm that drops it. When
+// Keycloak does not keep the marker, the realm's user profile drops unmanaged
+// attributes; the reconciler then stops writing it for every user of that
+// realm until the process restarts, and the record of the create rests on
+// status alone. The marker records ownership, not declared state, so writing
+// it is not stamped as a mutation, and a failure to write it is logged and
+// counted but does not make the resource unready.
+func (r *UserReconciler) ensureOwnerMarker(ctx context.Context, kc UserClient, realm string, user *keycloakv1alpha1.User, userID string) {
+	if _, dropped := r.markerDropped.Load(realm); dropped {
+		return
+	}
+	logger := log.FromContext(ctx)
+	stored, err := kc.SetUserAttribute(ctx, userID, keycloak.OwnerUIDAttr, string(user.UID))
+	recordKeycloakAPI(opSetUserAttribute, err)
+	if err != nil {
+		logger.Error(err, "marking Keycloak user as created by this resource",
+			"email", user.Spec.Email, "attribute", keycloak.OwnerUIDAttr)
+		return
+	}
+	if !stored {
+		r.markerDropped.Store(realm, struct{}{})
+		logger.Info("Keycloak did not keep the owner marker on the user; the realm's user profile drops unmanaged attributes, so users of this realm are not marked",
+			"email", user.Spec.Email, "realm", realm, "attribute", keycloak.OwnerUIDAttr)
+	}
+}
+
 // desiredUser builds the Keycloak user representation to create. The username
 // defaults to the email when spec.username is empty. The first and last name
 // are sent only when set in spec. EmailVerified is set true so
@@ -264,6 +319,10 @@ func (r *UserReconciler) desiredUser(user *keycloakv1alpha1.User) keycloak.User 
 		LastName:      user.Spec.LastName,
 		Enabled:       true,
 		EmailVerified: true,
+		// The owner marker goes in the create itself, so the user never exists
+		// without the record that this resource created it, where the realm
+		// keeps it.
+		Attributes: map[string][]string{keycloak.OwnerUIDAttr: {string(user.UID)}},
 	}
 }
 
@@ -563,11 +622,17 @@ func (r *UserReconciler) reconcileDelete(ctx context.Context, logger logr.Logger
 	// (rejected, blocked on a missing/not-ready instance, a denied ReferenceGrant,
 	// a missing credential, or an unresolved Conflict) AND it added no side effects
 	// to an adopted user — currently only a managed IdP link.
+	// A User with no record of a create or adoption first consults the owner
+	// marker, in case the status write that recorded its create was lost
+	// (deleteIfMarked); it never waits on an instance that does not resolve.
 	// Drop the finalizer immediately rather than resolving a Ready instance +
 	// credential that may never resolve. A created user always needs its delete, so
 	// it is never short-circuited here.
 	deleteAdopted := user.Spec.DeletionPolicy == keycloakv1alpha1.DeletionPolicyDelete && user.Status.Adopted
 	if !user.Status.Created && !deleteAdopted && user.Status.ManagedIdentityProvider == "" {
+		if !user.Status.Adopted {
+			return r.deleteIfMarked(ctx, user)
+		}
 		return r.removeFinalizer(ctx, user)
 	}
 
@@ -644,6 +709,43 @@ func (r *UserReconciler) reconcileDelete(ctx context.Context, logger logr.Logger
 	}
 	r.Recorder.Event(user, corev1.EventTypeNormal, ReasonReleased,
 		fmt.Sprintf("released adopted Keycloak user %q (pruned controller-added IdP link, user not deleted)", user.Spec.Email))
+	return r.removeFinalizer(ctx, user)
+}
+
+// deleteIfMarked runs the finalizer of a User whose status records neither a
+// create nor an adoption and no managed IdP link: never provisioned, in
+// Conflict, or a create whose status write was lost. When the Keycloak user
+// with the email carries this resource's UID in OwnerUIDAttr, this resource
+// created it, and it is deleted as a created user. Any other user is left
+// alone, and so is every user of a realm that drops the marker. When the
+// Instance or credential does not resolve, the marker cannot be read and the
+// finalizer is dropped without touching Keycloak, as before the marker existed.
+func (r *UserReconciler) deleteIfMarked(ctx context.Context, user *keycloakv1alpha1.User) (ctrl.Result, error) {
+	cleanup, err := resolveMarkerCleanup(ctx, r.Client, r.APIReader, r.Namespace, "User", user, user.Spec.InstanceRef)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if cleanup == nil {
+		return r.removeFinalizer(ctx, user)
+	}
+	kc := r.NewClient(cleanup.cred, cleanup.instance.Spec.URL, cleanup.instance.Spec.Realm, cleanup.instance.Spec.CABundle)
+	current, err := kc.FindUserByEmail(ctx, user.Spec.Email)
+	recordKeycloakAPI(opFindUserByEmail, err)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("reading Keycloak user %q before cleanup: %w", user.Spec.Email, err)
+	}
+	if current == nil || keycloak.AttributeValue(current.Attributes, keycloak.OwnerUIDAttr) != string(user.UID) {
+		return r.removeFinalizer(ctx, user)
+	}
+	delErr := kc.DeleteUserIfExists(ctx, current.ID)
+	recordKeycloakAPI(opDeleteUser, delErr)
+	if delErr != nil {
+		r.Recorder.Event(user, corev1.EventTypeWarning, ReasonKeycloakError,
+			fmt.Sprintf("deleting Keycloak user %q: %v", user.Spec.Email, delErr))
+		return ctrl.Result{}, fmt.Errorf("deleting Keycloak user %q: %w", user.Spec.Email, delErr)
+	}
+	r.Recorder.Event(user, corev1.EventTypeNormal, "Deleted",
+		fmt.Sprintf("deleted Keycloak user %q, which carries this resource's %s attribute", user.Spec.Email, keycloak.OwnerUIDAttr))
 	return r.removeFinalizer(ctx, user)
 }
 
@@ -829,7 +931,7 @@ func (r *UserReconciler) removeFinalizer(ctx context.Context, user *keycloakv1al
 func (r *UserReconciler) updateStatus(ctx context.Context, user *keycloakv1alpha1.User) error {
 	base := user.DeepCopy()
 	user.Status.ObservedGeneration = user.Generation
-	return ctrlshared.PatchStatus(ctx, r.Client, base, user, "User")
+	return ctrlshared.PatchStatusFrom(ctx, r.APIReader, r.Client, base, user, "User")
 }
 
 // SetupWithManager wires the reconciler into the manager.

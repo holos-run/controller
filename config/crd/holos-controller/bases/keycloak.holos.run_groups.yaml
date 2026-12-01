@@ -315,7 +315,11 @@ spec:
                   created the Keycloak group (true) versus adopted or has not yet provisioned one (false). It is the controller-managed
                   owner record persisted on the resource's own status so it survives
                   controller restarts; the finalizer deletes the Keycloak group only when
-                  Created is true, never an adopted group.
+                  Created is true, never an adopted group. A group this resource creates also
+                  carries the attribute holos.run/owner-uid set to this resource's UID, so
+                  the record of the create survives a lost status write: a group with that
+                  attribute is treated as created by this resource, including by the
+                  finalizer, and one carrying another UID is not.
                 type: boolean
               groupID:
                 description: |-
