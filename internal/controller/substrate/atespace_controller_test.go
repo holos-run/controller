@@ -36,6 +36,24 @@ func newAtespace(t *testing.T, name string, policy substratev1alpha1.DeletionPol
 	return obj
 }
 
+// newAdoptingAtespace is newAtespace with spec.adopt set.
+func newAdoptingAtespace(t *testing.T, name string, policy substratev1alpha1.DeletionPolicy, editors ...substratev1alpha1.Principal) *substratev1alpha1.Atespace {
+	t.Helper()
+	obj := &substratev1alpha1.Atespace{
+		ObjectMeta: metav1.ObjectMeta{Namespace: servedNamespace, Name: name},
+		Spec: substratev1alpha1.AtespaceSpec{
+			Owners:         []substratev1alpha1.Principal{owner},
+			Editors:        editors,
+			DeletionPolicy: policy,
+			Adopt:          true,
+		},
+	}
+	if err := k8sClient.Create(context.Background(), obj); err != nil {
+		t.Fatalf("creating Atespace: %v", err)
+	}
+	return obj
+}
+
 func get(t *testing.T, obj *substratev1alpha1.Atespace) *substratev1alpha1.Atespace {
 	t.Helper()
 	out := &substratev1alpha1.Atespace{}
@@ -146,7 +164,7 @@ func TestAtespaceAdoptedHealsOnlyItsBindings(t *testing.T) {
 		Bindings: []*ateapi.Binding{{Role: "owner", Members: []string{added}}, {Role: "viewer", Members: []string{added}}},
 	}
 	r, _ := newReconciler(t, fake, &fakeTokens{})
-	obj := newAtespace(t, "adopted", "", machine)
+	obj := newAdoptingAtespace(t, "adopted", "", machine)
 
 	if err := settle(t, r, obj); err != nil {
 		t.Fatalf("reconcile: %v", err)
@@ -495,7 +513,7 @@ func TestAtespaceAdoptedAndRecreatedStaysAdopted(t *testing.T) {
 	fake := newFakeSubstrate()
 	fake.atespaces["recreated"] = "00000000-0000-4000-8000-555555555555"
 	r, _ := newReconciler(t, fake, &fakeTokens{})
-	obj := newAtespace(t, "recreated", "")
+	obj := newAdoptingAtespace(t, "recreated", "")
 	if err := settle(t, r, obj); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -551,4 +569,161 @@ func TestAtespaceAHungAPIFailsTheReconcile(t *testing.T) {
 	fake.hang = false
 	fake.mu.Unlock()
 	deleteAndSettle(t, r, obj)
+}
+
+// TestAtespaceExistingIsAConflictWithoutAdopt checks that an atespace that
+// exists in Substrate and that the resource did not create is not taken over
+// without spec.adopt: Ready is False with the reason Conflict, the access
+// policy is not touched, and an explicit Delete policy does not delete it.
+// Setting spec.adopt then adopts it.
+func TestAtespaceExistingIsAConflictWithoutAdopt(t *testing.T) {
+	fake := newFakeSubstrate()
+	const uid = "00000000-0000-4000-8000-444444444444"
+	fake.atespaces["taken"] = uid
+	fake.policies["taken"] = &ateapi.AccessPolicy{
+		Metadata: &ateapi.ResourceMetadata{Name: "default", Uid: "00000000-0000-4000-8000-444444444443", Version: 1},
+		Bindings: []*ateapi.Binding{{Role: "owner", Members: []string{added}}},
+	}
+	r, recorder := newReconciler(t, fake, &fakeTokens{})
+	obj := newAtespace(t, "taken", substratev1alpha1.DeletionPolicyDelete, machine)
+
+	res, err := reconcileOnce(t, r, obj)
+	for err == nil && res.RequeueAfter == requeueImmediately {
+		res, err = reconcileOnce(t, r, obj)
+	}
+	if err != nil {
+		t.Fatalf("a conflict is not an error to retry: %v", err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Errorf("requeue after %s, want none: a spec change reconciles again", res.RequeueAfter)
+	}
+	got := get(t, obj)
+	if c := ready(got); c == nil || c.Status != metav1.ConditionFalse || c.Reason != substratev1alpha1.ReasonConflict {
+		t.Fatalf("Ready = %+v, want False Conflict", c)
+	}
+	if c := meta.FindStatusCondition(got.Status.Conditions, substratev1alpha1.ConditionAccepted); c == nil || c.Status != metav1.ConditionFalse {
+		t.Errorf("Accepted = %+v, want False", c)
+	}
+	if got.Status.UID != "" || got.Status.Created != nil {
+		t.Errorf("status uid %q created %v, want nothing recorded", got.Status.UID, got.Status.Created)
+	}
+	if n := fake.callCount("UpdateAtespaceAccessPolicy") + fake.callCount("CreateAtespaceAccessPolicy"); n != 0 {
+		t.Errorf("the access policy was written %d times, want none", n)
+	}
+	if p := fake.policy("taken"); !slices.Equal(members(p, "owner"), []string{added}) || len(members(p, "editor")) != 0 {
+		t.Errorf("policy = %v, want it as it was", p)
+	}
+	found := false
+	for len(recorder.Events) > 0 {
+		if e := <-recorder.Events; strings.Contains(e, substratev1alpha1.ReasonConflict) {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("no Conflict event")
+	}
+
+	// spec.adopt takes it over.
+	got.Spec.Adopt = true
+	if err := k8sClient.Update(context.Background(), got); err != nil {
+		t.Fatalf("setting spec.adopt: %v", err)
+	}
+	if err := settle(t, r, obj); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	got = get(t, obj)
+	if c := ready(got); c == nil || c.Status != metav1.ConditionTrue || c.Reason != substratev1alpha1.ReasonAdopted {
+		t.Fatalf("Ready = %+v, want True Adopted", c)
+	}
+	if got.Status.UID != uid || got.Status.Created == nil || *got.Status.Created {
+		t.Errorf("status uid %q created %v, want the existing uid and created false", got.Status.UID, got.Status.Created)
+	}
+}
+
+// TestAtespaceConflictDeleteLeavesTheAtespace checks that deleting a resource
+// in Conflict leaves the atespace, its actors and its tags, whatever the
+// deletion policy says, since the resource never recorded it.
+func TestAtespaceConflictDeleteLeavesTheAtespace(t *testing.T) {
+	fake := newFakeSubstrate()
+	fake.atespaces["platform"] = "00000000-0000-4000-8000-333333333333"
+	r, _ := newReconciler(t, fake, &fakeTokens{})
+	obj := newAtespace(t, "platform", substratev1alpha1.DeletionPolicyDelete)
+	if err := settle(t, r, obj); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if c := ready(get(t, obj)); c == nil || c.Reason != substratev1alpha1.ReasonConflict {
+		t.Fatalf("Ready = %+v, want Conflict", c)
+	}
+	deleteAndSettle(t, r, obj)
+	if !gone(t, obj) {
+		t.Error("Atespace still present")
+	}
+	if _, ok := fake.atespaces["platform"]; !ok {
+		t.Error("an atespace the resource never recorded was deleted")
+	}
+	for _, call := range []string{"ListActorTemplates", "ListActors", "ListTags", "DeleteAtespace"} {
+		if n := fake.callCount(call); n != 0 {
+			t.Errorf("%s called %d times, want none", call, n)
+		}
+	}
+}
+
+// TestAtespaceRecordedAdoptionKeepsWorking checks that a resource whose status
+// already records an adopted atespace, as one adopted before spec.adopt
+// existed does, keeps it without spec.adopt.
+func TestAtespaceRecordedAdoptionKeepsWorking(t *testing.T) {
+	fake := newFakeSubstrate()
+	const uid = "00000000-0000-4000-8000-222222222222"
+	fake.atespaces["recorded"] = uid
+	r, _ := newReconciler(t, fake, &fakeTokens{})
+	obj := newAtespace(t, "recorded", "")
+	if _, err := reconcileOnce(t, r, obj); err != nil { // the finalizer
+		t.Fatalf("reconcile: %v", err)
+	}
+	got := get(t, obj)
+	got.Status.UID = uid
+	got.Status.Created = ptr(false)
+	if err := k8sClient.Status().Update(context.Background(), got); err != nil {
+		t.Fatalf("recording the adoption: %v", err)
+	}
+	if err := settle(t, r, obj); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	got = get(t, obj)
+	if c := ready(got); c == nil || c.Status != metav1.ConditionTrue || c.Reason != substratev1alpha1.ReasonReconciled && c.Reason != substratev1alpha1.ReasonAdopted {
+		t.Fatalf("Ready = %+v, want True", c)
+	}
+	if got.Status.UID != uid || got.Status.Created == nil || *got.Status.Created {
+		t.Errorf("status uid %q created %v, want the recorded adoption kept", got.Status.UID, got.Status.Created)
+	}
+}
+
+// TestAtespaceReplacedIsAConflictWithoutAdopt checks that an atespace made
+// again by someone else, with another uid, after this resource created its
+// own is not taken over without spec.adopt.
+func TestAtespaceReplacedIsAConflictWithoutAdopt(t *testing.T) {
+	fake := newFakeSubstrate()
+	r, _ := newReconciler(t, fake, &fakeTokens{})
+	obj := newAtespace(t, "swapped", substratev1alpha1.DeletionPolicyDelete)
+	if err := settle(t, r, obj); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	recorded := get(t, obj).Status.UID
+	fake.mu.Lock()
+	fake.atespaces["swapped"] = "00000000-0000-4000-8000-111111111111"
+	fake.mu.Unlock()
+	if _, err := reconcileOnce(t, r, obj); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	got := get(t, obj)
+	if c := ready(got); c == nil || c.Reason != substratev1alpha1.ReasonConflict {
+		t.Fatalf("Ready = %+v, want Conflict", c)
+	}
+	if got.Status.UID != recorded {
+		t.Errorf("uid = %q, want the recorded %q kept", got.Status.UID, recorded)
+	}
+	deleteAndSettle(t, r, obj)
+	if _, ok := fake.atespaces["swapped"]; !ok {
+		t.Error("the other atespace was deleted")
+	}
 }

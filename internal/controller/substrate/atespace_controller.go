@@ -79,7 +79,27 @@ type AtespaceReconciler struct {
 	Tokens substrate.TokenSource
 	// Connect opens a connection to Substrate's API.
 	Connect func(ctx context.Context) (Control, error)
+	// APIReader is the manager's non-caching reader. The reconciler reads its
+	// Atespace through it, and through it re-reads it before a status write,
+	// so a reconcile never decides ownership from a copy older than the
+	// previous reconcile's status write, which recorded the atespace's uid.
+	// Nil reads through Client.
+	APIReader client.Reader
 }
+
+// reader is APIReader, or Client where none is set.
+func (r *AtespaceReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// conflictError is an existing atespace this resource may not take: it has
+// not recorded it as its own, and spec.adopt is not set.
+type conflictError struct{ message string }
+
+func (e *conflictError) Error() string { return e.message }
 
 // CacheByObject restricts the manager's Atespace informer to namespace, so
 // the API server sends no Atespace of any other namespace.
@@ -97,7 +117,7 @@ func (r *AtespaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	}
 
 	obj := &substratev1alpha1.Atespace{}
-	if err := r.Get(ctx, req.NamespacedName, obj); err != nil {
+	if err := r.reader().Get(ctx, req.NamespacedName, obj); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -121,6 +141,10 @@ func (r *AtespaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	before := obj.DeepCopy()
 	var m mutation
 	reason, err := r.ensureAtespace(ctx, api, obj, &m)
+	var cerr *conflictError
+	if errors.As(err, &cerr) {
+		return r.conflict(ctx, obj, cerr)
+	}
 	if err != nil {
 		return r.fail(ctx, obj, err, &m)
 	}
@@ -162,8 +186,10 @@ func (r *AtespaceReconciler) connect(ctx context.Context) (Control, error) {
 	return api, nil
 }
 
-// ensureAtespace creates the atespace, or adopts it where it exists, and
-// records its uid and whether this resource created it.
+// ensureAtespace creates the atespace, or, where it exists, keeps the one this
+// resource recorded (status.uid) or adopts another where spec.adopt is set,
+// and records its uid and whether this resource created it. An existing
+// atespace that is neither recorded nor to be adopted is a conflictError.
 func (r *AtespaceReconciler) ensureAtespace(ctx context.Context, api Control, obj *substratev1alpha1.Atespace, m *mutation) (string, error) {
 	created, err := api.CreateAtespace(ctx, &ateapi.CreateAtespaceRequest{
 		Atespace: &ateapi.Atespace{Metadata: &ateapi.ResourceMetadata{Name: obj.Name}},
@@ -189,8 +215,15 @@ func (r *AtespaceReconciler) ensureAtespace(ctx context.Context, api Control, ob
 		}
 		uid := got.GetMetadata().GetUid()
 		if obj.Status.UID != uid {
-			// Not the atespace this resource recorded, if it recorded one:
-			// adopted, and never deleted by an omitted deletionPolicy.
+			// Not the atespace this resource recorded: another's, unless
+			// spec.adopt takes it.
+			if !obj.Spec.Adopt {
+				if obj.Status.UID == "" {
+					return "", &conflictError{fmt.Sprintf("atespace %q already exists in Substrate and was not created by this resource; set spec.adopt to take it over", obj.Name)}
+				}
+				return "", &conflictError{fmt.Sprintf("atespace %q in Substrate is not the one this resource recorded (uid %s, recorded %s); set spec.adopt to take it over", obj.Name, uid, obj.Status.UID)}
+			}
+			// Adopted, and never deleted by an omitted deletionPolicy.
 			if obj.Status.UID != "" || obj.Status.Created == nil {
 				obj.Status.Created = ptr(false)
 			}
@@ -203,6 +236,18 @@ func (r *AtespaceReconciler) ensureAtespace(ctx context.Context, api Control, ob
 	default:
 		return "", fmt.Errorf("creating atespace %q: %w", obj.Name, err)
 	}
+}
+
+// conflict records Accepted, Programmed and Ready False with the reason
+// Conflict and does not requeue: a change to the spec, such as setting
+// spec.adopt, reconciles again. Status keeps what it recorded before.
+func (r *AtespaceReconciler) conflict(ctx context.Context, obj *substratev1alpha1.Atespace, cerr *conflictError) (ctrl.Result, error) {
+	before := obj.DeepCopy()
+	markConditions(obj, metav1.ConditionFalse, metav1.ConditionFalse, substratev1alpha1.ReasonConflict, cerr.message)
+	if err := r.writeStatus(ctx, before, obj, corev1.EventTypeWarning, substratev1alpha1.ReasonConflict, cerr.message); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
 }
 
 // ensurePolicy creates the atespace's access policy, or heals the bindings
@@ -314,7 +359,9 @@ func (r *AtespaceReconciler) deleteAtespace(ctx context.Context, obj *substratev
 		return false, fmt.Errorf("reading atespace %q: %w", name, err)
 	}
 	uid := got.GetMetadata().GetUid()
-	if obj.Status.UID != "" && uid != obj.Status.UID {
+	if uid != obj.Status.UID {
+		// Never recorded, as after a Conflict, or made again by someone
+		// else: not this resource's to delete.
 		log.FromContext(ctx).Info("leaving an atespace this resource did not record", "atespace", name, "uid", uid, "recorded", obj.Status.UID)
 		return true, nil
 	}
@@ -447,7 +494,7 @@ func (r *AtespaceReconciler) writeStatus(ctx context.Context, before, obj *subst
 		substratev1alpha1.ConditionAccepted, substratev1alpha1.ConditionProgrammed, substratev1alpha1.ConditionReady) {
 		r.Recorder.Event(obj, eventType, reason, message)
 	}
-	return ctrlshared.PatchStatus(ctx, r.Client, before.DeepCopy(), obj, "Atespace")
+	return ctrlshared.PatchStatusFrom(ctx, r.reader(), r.Client, before.DeepCopy(), obj, "Atespace")
 }
 
 // SetupWithManager registers the reconciler. The manager's cache must hold
