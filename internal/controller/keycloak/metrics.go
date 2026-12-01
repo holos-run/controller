@@ -78,6 +78,8 @@ const (
 	opGetClientSecret        = "get_client_secret"
 	opCreateClientRole       = "create_client_role"
 	opEnsureClientRoleMapper = "ensure_client_role_mapper"
+	opEnsureAudienceMapper   = "ensure_audience_mapper"
+	opDeleteAudienceMapper   = "delete_audience_mapper"
 )
 
 var (

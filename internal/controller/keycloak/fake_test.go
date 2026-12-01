@@ -2,6 +2,7 @@ package keycloak
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -133,6 +134,9 @@ type fakeClient struct {
 	forbidRoleCreate map[string]bool
 	// roleMappers records each clientUUID the client-role mapper was ensured on.
 	roleMappers map[string]bool
+	// protocolMappers records, per "<clientUUID>/<name>", the protocol mapper
+	// EnsureProtocolMapper ensured and DeleteProtocolMapperByName removes.
+	protocolMappers map[string]keycloak.ProtocolMapper
 	// clientSecrets maps a clientUUID to the generated confidential secret value
 	// GetClientSecret returns.
 	clientSecrets map[string]string
@@ -171,6 +175,7 @@ func newFakeClient(existingGroups ...string) *fakeClient {
 		createdClientRoles:   map[string]map[string]bool{},
 		forbidRoleCreate:     map[string]bool{},
 		roleMappers:          map[string]bool{},
+		protocolMappers:      map[string]keycloak.ProtocolMapper{},
 		clientSecrets:        map[string]string{},
 		createdClientAttrs:   map[string]map[string]string{},
 		lastUpdateFields:     map[string]keycloak.ClientFields{},
@@ -764,15 +769,38 @@ func (f *fakeClient) UpdateClientFields(ctx context.Context, clientUUID string, 
 		if fields.WebOrigins != nil {
 			current.WebOrigins = append([]string(nil), (*fields.WebOrigins)...)
 		}
-		if current.Attributes == nil {
-			current.Attributes = map[string]string{}
+		if fields.StandardFlowEnabled != nil {
+			v := *fields.StandardFlowEnabled
+			current.StandardFlowEnabled = &v
 		}
-		for _, attr := range fields.RemoveAttributes {
-			delete(current.Attributes, attr)
+		if fields.FullScopeAllowed != nil {
+			v := *fields.FullScopeAllowed
+			current.FullScopeAllowed = &v
 		}
-		for k, v := range fields.Attributes {
-			current.Attributes[k] = v
+		// Model the real update: the fields are applied to the fetched
+		// representation (ClientFields.Apply), and Keycloak then sets each
+		// attribute the PUT carries, removes one sent empty, and keeps every
+		// stored attribute the PUT leaves out.
+		sent := map[string]any{}
+		for k, v := range current.Attributes {
+			sent[k] = v
 		}
+		raw := keycloak.RawClient{"attributes": sent}
+		fields.Apply(raw)
+		stored := map[string]string{}
+		for k, v := range current.Attributes {
+			stored[k] = v
+		}
+		if attrs, ok := raw["attributes"].(map[string]any); ok {
+			for k, v := range attrs {
+				if str, _ := v.(string); str == "" {
+					delete(stored, k)
+				} else {
+					stored[k] = str
+				}
+			}
+		}
+		current.Attributes = stored
 		f.clientObjects[clientID] = current
 		break
 	}
@@ -828,6 +856,45 @@ func (f *fakeClient) EnsureClientRoleMapper(ctx context.Context, clientUUID, nam
 	f.record("EnsureMapper:" + clientUUID + "/" + name + "/" + clientID + "/" + claimName)
 	f.roleMappers[clientUUID] = true
 	return nil
+}
+
+func (f *fakeClient) EnsureProtocolMapper(ctx context.Context, clientUUID string, desired keycloak.ProtocolMapper) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("EnsureProtocolMapper:" + clientUUID + "/" + desired.Name)
+	key := clientUUID + "/" + desired.Name
+	if cur, ok := f.protocolMappers[key]; ok && cur.ProtocolMapper == desired.ProtocolMapper && maps.Equal(cur.Config, desired.Config) {
+		return false, nil
+	}
+	f.protocolMappers[key] = desired
+	return true, nil
+}
+
+func (f *fakeClient) DeleteProtocolMapperByName(ctx context.Context, clientUUID, name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := clientUUID + "/" + name
+	if _, ok := f.protocolMappers[key]; !ok {
+		return false, nil
+	}
+	f.record("DeleteProtocolMapper:" + key)
+	delete(f.protocolMappers, key)
+	return true, nil
+}
+
+// protocolMapper returns the protocol mapper named name on clientUUID, if any.
+func (f *fakeClient) protocolMapper(clientUUID, name string) (keycloak.ProtocolMapper, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m, ok := f.protocolMappers[clientUUID+"/"+name]
+	return m, ok
+}
+
+// clientObject returns the client's current managed fields by clientId.
+func (f *fakeClient) clientObject(clientID string) keycloak.OIDCClient {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.clientObjects[clientID]
 }
 
 func (f *fakeClient) GetClientSecret(ctx context.Context, clientUUID string) (*keycloak.ClientSecret, error) {

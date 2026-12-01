@@ -34,24 +34,36 @@ type ClientFields struct {
 	RedirectURIs *[]string
 	// WebOrigins, when non-nil, replaces the CORS web-origin list.
 	WebOrigins *[]string
+	// StandardFlowEnabled, when non-nil, sets whether the authorization code
+	// flow is allowed.
+	StandardFlowEnabled *bool
+	// FullScopeAllowed, when non-nil, sets whether every role a user holds is
+	// in the client's scope.
+	FullScopeAllowed *bool
 	// Attributes, when non-nil, MERGES the given attribute keys onto the client's
 	// existing attributes map (rather than replacing it), so a managed attribute
 	// such as the PKCE code-challenge method is set without clobbering unmanaged
 	// attributes Keycloak or another owner stored. Only the supplied keys are
 	// written.
 	Attributes map[string]string
-	// RemoveAttributes lists attribute keys to DELETE from the client's existing
-	// attributes map, so a managed attribute (e.g. the PKCE code-challenge method on
-	// a client converging to no-PKCE) is actively cleared rather than left stale by
-	// the merge-only Attributes path. Removing a key already absent is a no-op. A
-	// key present in both Attributes and RemoveAttributes is set (Attributes wins).
+	// RemoveAttributes lists attribute keys to clear on the client, so a managed
+	// attribute (e.g. the PKCE code-challenge method on a client converging to
+	// no-PKCE) is actively cleared rather than left stale by the merge-only
+	// Attributes path. Keycloak's client update sets only the attributes the
+	// representation carries and keeps every stored attribute it leaves out
+	// (RepresentationToModel.updateClient), so leaving a key out of the PUT
+	// never clears it; Keycloak removes an attribute it is sent with an empty
+	// value (the JPA ClientAdapter.setAttribute), so each key here is sent as
+	// "". A key present in both Attributes and RemoveAttributes is set
+	// (Attributes wins).
 	RemoveAttributes []string
 }
 
-// apply writes the set (non-nil) fields onto raw, leaving every other key
+// Apply writes the set (non-nil) fields onto raw, leaving every other key
 // untouched. Attributes are merged key-by-key onto the existing attributes map
-// so unmanaged attribute keys survive.
-func (f ClientFields) apply(raw RawClient) {
+// so unmanaged attribute keys survive, and each of RemoveAttributes is written
+// as "", which Keycloak takes as removal.
+func (f ClientFields) Apply(raw RawClient) {
 	if f.Name != nil {
 		raw["name"] = *f.Name
 	}
@@ -70,13 +82,19 @@ func (f ClientFields) apply(raw RawClient) {
 	if f.WebOrigins != nil {
 		raw["webOrigins"] = *f.WebOrigins
 	}
+	if f.StandardFlowEnabled != nil {
+		raw["standardFlowEnabled"] = *f.StandardFlowEnabled
+	}
+	if f.FullScopeAllowed != nil {
+		raw["fullScopeAllowed"] = *f.FullScopeAllowed
+	}
 	if f.Attributes != nil || len(f.RemoveAttributes) > 0 {
 		attrs, _ := raw["attributes"].(map[string]any)
 		if attrs == nil {
 			attrs = map[string]any{}
 		}
 		for _, k := range f.RemoveAttributes {
-			delete(attrs, k)
+			attrs[k] = ""
 		}
 		for k, v := range f.Attributes {
 			attrs[k] = v
@@ -122,6 +140,13 @@ type OIDCClient struct {
 	RedirectURIs []string `json:"redirectUris,omitempty"`
 	// WebOrigins are the client's allowed CORS web origins.
 	WebOrigins []string `json:"webOrigins,omitempty"`
+	// StandardFlowEnabled is whether the authorization code flow is allowed.
+	// A pointer so a create that leaves it unset gets Keycloak's default (on),
+	// and a read that lacks it is told apart from false.
+	StandardFlowEnabled *bool `json:"standardFlowEnabled,omitempty"`
+	// FullScopeAllowed is whether every role a user holds is in the client's
+	// scope. A pointer for the same reason as StandardFlowEnabled.
+	FullScopeAllowed *bool `json:"fullScopeAllowed,omitempty"`
 	// Attributes carries the client's attribute map (e.g. the PKCE
 	// pkce.code.challenge.method). Set on create to program managed attributes;
 	// omitempty so an unset map is not sent.
@@ -282,7 +307,7 @@ func (c *Client) UpdateClientFields(ctx context.Context, clientUUID string, f Cl
 	if err != nil {
 		return err
 	}
-	f.apply(raw)
+	f.Apply(raw)
 	return c.UpdateClientRaw(ctx, clientUUID, raw)
 }
 
@@ -517,4 +542,104 @@ func (c *Client) ListGroupClientRoles(ctx context.Context, groupID, clientUUID s
 func (c *Client) RemoveClientRoleFromGroup(ctx context.Context, groupID, clientUUID string, role ClientRole) error {
 	path := c.adminPath("/groups/" + url.PathEscape(groupID) + "/role-mappings/clients/" + url.PathEscape(clientUUID))
 	return c.doJSON(ctx, http.MethodDelete, path, []ClientRole{role}, nil)
+}
+
+// ProtocolMapperAudience is the Keycloak protocol-mapper type that adds a
+// client's ID to a token's aud (included.client.audience).
+const ProtocolMapperAudience = "oidc-audience-mapper"
+
+// DeviceAuthorizationGrantAttr is the Keycloak client-attribute key that turns
+// on the OAuth 2.0 Device Authorization Grant (RFC 8628) for a client, "true"
+// when on.
+const DeviceAuthorizationGrantAttr = "oauth2.device.authorization.grant.enabled"
+
+// AccessTokenLifespanAttr is the Keycloak client-attribute key holding the
+// client's access token lifespan in whole seconds, over the realm's.
+const AccessTokenLifespanAttr = "access.token.lifespan"
+
+// AudienceMapperConfig builds the desired oidc-audience-mapper config: clientID
+// in the access token's aud and in token introspection, not in the ID token,
+// and no custom audience. The mapper adds both of its audiences when both are
+// set, and a config key the desired config leaves out is not compared
+// (mapperMatchesDesired), so the custom audience is given as "": a custom
+// audience added by hand is then a drift, corrected back to none.
+func AudienceMapperConfig(clientID string) map[string]string {
+	return map[string]string{
+		"included.client.audience":  clientID,
+		"included.custom.audience":  "",
+		"id.token.claim":            "false",
+		"access.token.claim":        "true",
+		"introspection.token.claim": "true",
+	}
+}
+
+// EnsureProtocolMapper idempotently ensures a protocol mapper named
+// desired.Name is on the client with desired's type and every desired config
+// key/value. A same-named mapper that differs is PUT back to the desired
+// definition; a missing one is created, a concurrent creator's 409 tolerated by
+// re-reading and converging. It reports whether it changed Keycloak.
+func (c *Client) EnsureProtocolMapper(ctx context.Context, clientUUID string, desired ProtocolMapper) (bool, error) {
+	if desired.Protocol == "" {
+		desired.Protocol = "openid-connect"
+	}
+	converge := func(mappers []ProtocolMapper) (found, changed bool, err error) {
+		for _, m := range mappers {
+			if m.Name != desired.Name {
+				continue
+			}
+			if mapperMatchesDesired(m, desired.ProtocolMapper, desired.Config) {
+				return true, false, nil
+			}
+			corrected := desired
+			corrected.ID = m.ID
+			return true, true, c.UpdateProtocolMapper(ctx, clientUUID, corrected)
+		}
+		return false, false, nil
+	}
+	mappers, err := c.ListProtocolMappers(ctx, clientUUID)
+	if err != nil {
+		return false, err
+	}
+	if found, changed, err := converge(mappers); found {
+		return changed, err
+	}
+	desired.ID = ""
+	err = c.CreateProtocolMapper(ctx, clientUUID, desired)
+	if err == nil {
+		return true, nil
+	}
+	if !IsConflict(err) {
+		return false, err
+	}
+	mappers, lerr := c.ListProtocolMappers(ctx, clientUUID)
+	if lerr != nil {
+		return false, lerr
+	}
+	if found, changed, cerr := converge(mappers); found {
+		return changed, cerr
+	}
+	return false, err
+}
+
+// DeleteProtocolMapperByName deletes the client's protocol mapper named name
+// via DELETE /admin/realms/{realm}/clients/{clientUUID}/protocol-mappers/models/{id}
+// when one is present, and reports whether it deleted one. An absent mapper,
+// or one a concurrent actor deleted first, is not an error.
+func (c *Client) DeleteProtocolMapperByName(ctx context.Context, clientUUID, name string) (bool, error) {
+	mappers, err := c.ListProtocolMappers(ctx, clientUUID)
+	if err != nil {
+		return false, err
+	}
+	for _, m := range mappers {
+		if m.Name != name {
+			continue
+		}
+		path := c.adminPath("/clients/" + url.PathEscape(clientUUID) + "/protocol-mappers/models/" + url.PathEscape(m.ID))
+		err := c.doJSON(ctx, http.MethodDelete, path, nil, nil)
+		if IsNotFound(err) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	return false, nil
 }
