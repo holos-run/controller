@@ -435,7 +435,7 @@ func clientMatchesDesired(existing *keycloak.OIDCClient, kclient *keycloakv1alph
 		}
 	}
 	for _, k := range remove {
-		if _, ok := existing.Attributes[k]; ok {
+		if existing.Attributes[k] != "" {
 			return false
 		}
 	}

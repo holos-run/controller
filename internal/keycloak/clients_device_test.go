@@ -117,6 +117,36 @@ func TestEnsureProtocolMapperCorrectsDrift(t *testing.T) {
 	}
 }
 
+// TestEnsureProtocolMapperCorrectsACustomAudience checks a custom audience
+// added by hand to the own-audience mapper is drift: the token would carry a
+// second audience, which a service that checks aud exactly refuses.
+func TestEnsureProtocolMapperCorrectsACustomAudience(t *testing.T) {
+	var putBody map[string]any
+	m := &muxHandler{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){
+		"GET " + clientsBase + "/uuid-1/protocol-mappers/models": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `[{"id":"m1","name":"own-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","config":{"included.client.audience":"login","included.custom.audience":"extra","id.token.claim":"false","access.token.claim":"true","introspection.token.claim":"true"}}]`)
+		},
+		"PUT " + clientsBase + "/uuid-1/protocol-mappers/models/m1": func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			putBody = decodeJSONObject(t, body)
+			w.WriteHeader(http.StatusNoContent)
+		},
+	}}
+	c, _ := newTestClient(t, m)
+
+	changed, err := c.EnsureProtocolMapper(context.Background(), "uuid-1", ProtocolMapper{
+		Name: "own-audience", ProtocolMapper: ProtocolMapperAudience, Config: AudienceMapperConfig("login"),
+	})
+	if err != nil || !changed {
+		t.Fatalf("EnsureProtocolMapper = (%v, %v), want (true, nil)", changed, err)
+	}
+	cfg, _ := putBody["config"].(map[string]any)
+	if v, ok := cfg["included.custom.audience"]; !ok || v != "" {
+		t.Errorf("PUT config = %v, want the custom audience cleared", cfg)
+	}
+}
+
 func TestDeleteProtocolMapperByName(t *testing.T) {
 	deleted := false
 	m := &muxHandler{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){

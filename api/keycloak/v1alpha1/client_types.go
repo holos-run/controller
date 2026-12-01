@@ -141,11 +141,15 @@ type ClientSpec struct {
 	// AccessTokenLifespan is how long an access token issued to this client
 	// lives, the Keycloak client attribute access.token.lifespan, in whole
 	// seconds, such as 1h. When omitted the attribute is removed and the
-	// realm's access token lifespan applies. It must be between one minute
-	// and one day.
+	// realm's access token lifespan applies. It must be whole seconds, written
+	// in hours, minutes and seconds alone (1h, 90m, 3600s, 1h30m0s), between
+	// one minute and one day.
 	//
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('24h')",message="accessTokenLifespan must be between 1m and 24h"
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+[hms])+$`
+	// +kubebuilder:validation:MaxLength=32
 	AccessTokenLifespan *metav1.Duration `json:"accessTokenLifespan,omitempty"`
 
 	// FullScopeAllowed is Keycloak's "full scope allowed" for the client:

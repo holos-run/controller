@@ -777,15 +777,30 @@ func (f *fakeClient) UpdateClientFields(ctx context.Context, clientUUID string, 
 			v := *fields.FullScopeAllowed
 			current.FullScopeAllowed = &v
 		}
-		if current.Attributes == nil {
-			current.Attributes = map[string]string{}
+		// Model the real update: the fields are applied to the fetched
+		// representation (ClientFields.Apply), and Keycloak then sets each
+		// attribute the PUT carries, removes one sent empty, and keeps every
+		// stored attribute the PUT leaves out.
+		sent := map[string]any{}
+		for k, v := range current.Attributes {
+			sent[k] = v
 		}
-		for _, attr := range fields.RemoveAttributes {
-			delete(current.Attributes, attr)
+		raw := keycloak.RawClient{"attributes": sent}
+		fields.Apply(raw)
+		stored := map[string]string{}
+		for k, v := range current.Attributes {
+			stored[k] = v
 		}
-		for k, v := range fields.Attributes {
-			current.Attributes[k] = v
+		if attrs, ok := raw["attributes"].(map[string]any); ok {
+			for k, v := range attrs {
+				if str, _ := v.(string); str == "" {
+					delete(stored, k)
+				} else {
+					stored[k] = str
+				}
+			}
 		}
+		current.Attributes = stored
 		f.clientObjects[clientID] = current
 		break
 	}

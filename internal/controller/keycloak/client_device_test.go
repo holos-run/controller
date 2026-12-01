@@ -111,6 +111,68 @@ func TestClientReconcileDeviceFlowClient(t *testing.T) {
 	if _, ok := fake.protocolMapper(uuid, audienceMapperName); ok {
 		t.Errorf("audience mapper still present after ownAudience was turned off")
 	}
+
+	// The cleared client is converged: the next pass makes no update. Keycloak
+	// keeps an attribute a PUT leaves out, so a removal that left the key out
+	// rather than sending it empty would leave it set and update every pass.
+	fake.resetCalls()
+	if _, err := reconcileClient(ctx, r, key); err != nil {
+		t.Fatalf("steady reconcile after edit: %v", err)
+	}
+	if fake.callsContain("UpdateClient:" + uuid) {
+		t.Errorf("reconcile after the attributes were cleared updated the client again; attributes = %v", fake.clientObject("login-example").Attributes)
+	}
+}
+
+// TestClientReconcileAdoptedConfidentialPKCERemoved checks an adopted
+// confidential client that carries the PKCE attribute has it removed in
+// Keycloak, not left stored, and is then left alone.
+func TestClientReconcileAdoptedConfidentialPKCERemoved(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-client-pkce-removed"
+	makeNamespace(t, ctx, ns)
+	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, ns, "kc")
+
+	fake := newFakeClient()
+	fake.seedClient("conf-example", "uuid-conf")
+	fake.mu.Lock()
+	c := fake.clientObjects["conf-example"]
+	c.Attributes = map[string]string{keycloak.PKCECodeChallengeMethodAttr: keycloak.PKCEMethodS256, "keep": "yes"}
+	fake.clientObjects["conf-example"] = c
+	fake.mu.Unlock()
+
+	kclient := &keycloakv1alpha1.Client{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "conf"},
+		Spec: keycloakv1alpha1.ClientSpec{
+			ClientID:    "conf-example",
+			Type:        keycloakv1alpha1.ClientTypeConfidential,
+			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
+			SecretRef:   &keycloakv1alpha1.ClientSecretReference{Name: "conf-secret", Key: "secret"},
+			Adopt:       true,
+		},
+	}
+	if err := shared.k8sClient.Create(ctx, kclient); err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	r, _ := newClientReconciler(fake, ns)
+	key := client.ObjectKeyFromObject(kclient)
+	reconcileClientToSteady(t, ctx, r, key)
+
+	attrs := fake.clientObject("conf-example").Attributes
+	if _, ok := attrs[keycloak.PKCECodeChallengeMethodAttr]; ok || attrs["keep"] != "yes" {
+		t.Errorf("attributes = %v, want PKCE removed and keep kept", attrs)
+	}
+	fake.resetCalls()
+	if _, err := reconcileClient(ctx, r, key); err != nil {
+		t.Fatalf("steady reconcile: %v", err)
+	}
+	if fake.callsContain("UpdateClient:uuid-conf") {
+		t.Errorf("steady reconcile updated the client again; calls = %v", fake.calls)
+	}
 }
 
 // TestClientAccessTokenLifespanBounds checks the CEL bound on
@@ -122,7 +184,7 @@ func TestClientAccessTokenLifespanBounds(t *testing.T) {
 	ctx := context.Background()
 	const ns = "kc-client-lifespan"
 	makeNamespace(t, ctx, ns)
-	for name, d := range map[string]time.Duration{"too-short": 30 * time.Second, "too-long": 25 * time.Hour} {
+	for name, d := range map[string]time.Duration{"too-short": 30 * time.Second, "too-long": 25 * time.Hour, "fractional": 90*time.Second + 500*time.Millisecond} {
 		c := &keycloakv1alpha1.Client{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
 			Spec: keycloakv1alpha1.ClientSpec{

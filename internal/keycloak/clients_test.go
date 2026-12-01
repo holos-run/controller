@@ -744,8 +744,10 @@ func TestUpdateClientFieldsRemovesAttribute(t *testing.T) {
 	if !ok {
 		t.Fatalf("PUT body has no attributes map: %v", putBody)
 	}
-	if _, present := attrs[PKCECodeChallengeMethodAttr]; present {
-		t.Errorf("PKCE attribute was not removed: %v", attrs)
+	// Keycloak keeps a stored attribute the PUT leaves out and removes one
+	// sent empty, so removal is the key sent as "".
+	if v, present := attrs[PKCECodeChallengeMethodAttr]; !present || v != "" {
+		t.Errorf("PKCE attribute = %v (present %v), want it sent as \"\" so Keycloak removes it: %v", v, present, attrs)
 	}
 	if attrs["keep"] != "yes" {
 		t.Errorf("unmanaged attribute clobbered by removal: %v", attrs)

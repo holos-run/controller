@@ -46,18 +46,24 @@ type ClientFields struct {
 	// attributes Keycloak or another owner stored. Only the supplied keys are
 	// written.
 	Attributes map[string]string
-	// RemoveAttributes lists attribute keys to DELETE from the client's existing
-	// attributes map, so a managed attribute (e.g. the PKCE code-challenge method on
-	// a client converging to no-PKCE) is actively cleared rather than left stale by
-	// the merge-only Attributes path. Removing a key already absent is a no-op. A
-	// key present in both Attributes and RemoveAttributes is set (Attributes wins).
+	// RemoveAttributes lists attribute keys to clear on the client, so a managed
+	// attribute (e.g. the PKCE code-challenge method on a client converging to
+	// no-PKCE) is actively cleared rather than left stale by the merge-only
+	// Attributes path. Keycloak's client update sets only the attributes the
+	// representation carries and keeps every stored attribute it leaves out
+	// (RepresentationToModel.updateClient), so leaving a key out of the PUT
+	// never clears it; Keycloak removes an attribute it is sent with an empty
+	// value (the JPA ClientAdapter.setAttribute), so each key here is sent as
+	// "". A key present in both Attributes and RemoveAttributes is set
+	// (Attributes wins).
 	RemoveAttributes []string
 }
 
-// apply writes the set (non-nil) fields onto raw, leaving every other key
+// Apply writes the set (non-nil) fields onto raw, leaving every other key
 // untouched. Attributes are merged key-by-key onto the existing attributes map
-// so unmanaged attribute keys survive.
-func (f ClientFields) apply(raw RawClient) {
+// so unmanaged attribute keys survive, and each of RemoveAttributes is written
+// as "", which Keycloak takes as removal.
+func (f ClientFields) Apply(raw RawClient) {
 	if f.Name != nil {
 		raw["name"] = *f.Name
 	}
@@ -88,7 +94,7 @@ func (f ClientFields) apply(raw RawClient) {
 			attrs = map[string]any{}
 		}
 		for _, k := range f.RemoveAttributes {
-			delete(attrs, k)
+			attrs[k] = ""
 		}
 		for k, v := range f.Attributes {
 			attrs[k] = v
@@ -301,7 +307,7 @@ func (c *Client) UpdateClientFields(ctx context.Context, clientUUID string, f Cl
 	if err != nil {
 		return err
 	}
-	f.apply(raw)
+	f.Apply(raw)
 	return c.UpdateClientRaw(ctx, clientUUID, raw)
 }
 
@@ -552,10 +558,15 @@ const DeviceAuthorizationGrantAttr = "oauth2.device.authorization.grant.enabled"
 const AccessTokenLifespanAttr = "access.token.lifespan"
 
 // AudienceMapperConfig builds the desired oidc-audience-mapper config: clientID
-// in the access token's aud and in token introspection, not in the ID token.
+// in the access token's aud and in token introspection, not in the ID token,
+// and no custom audience. The mapper adds both of its audiences when both are
+// set, and a config key the desired config leaves out is not compared
+// (mapperMatchesDesired), so the custom audience is given as "": a custom
+// audience added by hand is then a drift, corrected back to none.
 func AudienceMapperConfig(clientID string) map[string]string {
 	return map[string]string{
 		"included.client.audience":  clientID,
+		"included.custom.audience":  "",
 		"id.token.claim":            "false",
 		"access.token.claim":        "true",
 		"introspection.token.claim": "true",
