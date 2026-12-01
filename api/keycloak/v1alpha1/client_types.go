@@ -117,6 +117,59 @@ type ClientSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self.all(r, !has(r.clientId))",message="clientRoles on a Client may not set clientId; a client defines roles on itself (use clientRef naming this client)"
 	ClientRoles []ClientRoleReference `json:"clientRoles,omitempty"`
 
+	// StandardFlow is whether the client may use the OAuth 2.0 authorization
+	// code flow, Keycloak's "standard flow". When omitted it is on, Keycloak's
+	// default for a new client, and the reconciler converges the client to on.
+	// Set it to false for a client that signs people in by the device grant
+	// alone (deviceAuthorizationGrant), so the client has no redirect at all.
+	//
+	// +optional
+	StandardFlow *bool `json:"standardFlow,omitempty"`
+
+	// DeviceAuthorizationGrant turns on the OAuth 2.0 Device Authorization
+	// Grant (RFC 8628) for the client, the Keycloak client attribute
+	// oauth2.device.authorization.grant.enabled: a command-line tool shows the
+	// person a URL and a code, and the person approves the sign-in in a
+	// browser. Default false: the reconciler removes the attribute, so the
+	// grant follows Keycloak's default of off. A public client also requires
+	// PKCE (S256), and Keycloak applies that to the device grant too, so the
+	// client's device authorization request must send a code_challenge.
+	//
+	// +optional
+	DeviceAuthorizationGrant bool `json:"deviceAuthorizationGrant,omitempty"`
+
+	// AccessTokenLifespan is how long an access token issued to this client
+	// lives, the Keycloak client attribute access.token.lifespan, in whole
+	// seconds, such as 1h. When omitted the attribute is removed and the
+	// realm's access token lifespan applies. It must be between one minute
+	// and one day.
+	//
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('24h')",message="accessTokenLifespan must be between 1m and 24h"
+	AccessTokenLifespan *metav1.Duration `json:"accessTokenLifespan,omitempty"`
+
+	// FullScopeAllowed is Keycloak's "full scope allowed" for the client:
+	// whether every role a user holds is in the client's tokens. When omitted
+	// it is on, Keycloak's default, and the reconciler converges the client to
+	// on. With it off no role of another client is in the scope, so the realm's
+	// roles client scope adds no other client, such as account, to the access
+	// token's aud: set it to false, with ownAudience, for a client whose access
+	// token must name this client alone in aud.
+	//
+	// +optional
+	FullScopeAllowed *bool `json:"fullScopeAllowed,omitempty"`
+
+	// OwnAudience, when true, makes the access token's aud name this client:
+	// the reconciler ensures an oidc-audience-mapper named own-audience on the
+	// client, with included.client.audience set to clientId, in the access
+	// token and token introspection and not in the ID token. A service that
+	// accepts this client's access tokens checks aud against clientId. When
+	// false the reconciler deletes a mapper of that name, if one is present.
+	// Keycloak serializes a single audience as a string.
+	//
+	// +optional
+	OwnAudience bool `json:"ownAudience,omitempty"`
+
 	// SecretRef names where a confidential client's generated secret is delivered
 	// (a generate-once Secret in this resource's namespace). It is required for a
 	// confidential client and forbidden for a public client (a public client

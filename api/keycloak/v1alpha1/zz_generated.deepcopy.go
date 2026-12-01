@@ -120,6 +120,21 @@ func (in *ClientSpec) DeepCopyInto(out *ClientSpec) {
 		*out = make([]ClientRoleReference, len(*in))
 		copy(*out, *in)
 	}
+	if in.StandardFlow != nil {
+		in, out := &in.StandardFlow, &out.StandardFlow
+		*out = new(bool)
+		**out = **in
+	}
+	if in.AccessTokenLifespan != nil {
+		in, out := &in.AccessTokenLifespan, &out.AccessTokenLifespan
+		*out = new(v1.Duration)
+		**out = **in
+	}
+	if in.FullScopeAllowed != nil {
+		in, out := &in.FullScopeAllowed, &out.FullScopeAllowed
+		*out = new(bool)
+		**out = **in
+	}
 	if in.SecretRef != nil {
 		in, out := &in.SecretRef, &out.SecretRef
 		*out = new(ClientSecretReference)

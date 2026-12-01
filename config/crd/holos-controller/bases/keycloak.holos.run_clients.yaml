@@ -72,6 +72,17 @@ spec:
               oidc-usermodel-client-role-mapper emits the role name into the shared groups
               claim (repo precedent in holos/components/keycloak/realm-config/buildplan.cue).
             properties:
+              accessTokenLifespan:
+                description: |-
+                  AccessTokenLifespan is how long an access token issued to this client
+                  lives, the Keycloak client attribute access.token.lifespan, in whole
+                  seconds, such as 1h. When omitted the attribute is removed and the
+                  realm's access token lifespan applies. It must be between one minute
+                  and one day.
+                type: string
+                x-kubernetes-validations:
+                - message: accessTokenLifespan must be between 1m and 24h
+                  rule: duration(self) >= duration('1m') && duration(self) <= duration('24h')
               adopt:
                 description: |-
                   Adopt opts in to taking ownership of a pre-existing Keycloak client of the
@@ -192,6 +203,27 @@ spec:
                   empty (the reconciler sends the spec value unconditionally on update, so a
                   console-set description is corrected back to the spec on every reconcile).
                 type: string
+              deviceAuthorizationGrant:
+                description: |-
+                  DeviceAuthorizationGrant turns on the OAuth 2.0 Device Authorization
+                  Grant (RFC 8628) for the client, the Keycloak client attribute
+                  oauth2.device.authorization.grant.enabled: a command-line tool shows the
+                  person a URL and a code, and the person approves the sign-in in a
+                  browser. Default false: the reconciler removes the attribute, so the
+                  grant follows Keycloak's default of off. A public client also requires
+                  PKCE (S256), and Keycloak applies that to the device grant too, so the
+                  client's device authorization request must send a code_challenge.
+                type: boolean
+              fullScopeAllowed:
+                description: |-
+                  FullScopeAllowed is Keycloak's "full scope allowed" for the client:
+                  whether every role a user holds is in the client's tokens. When omitted
+                  it is on, Keycloak's default, and the reconciler converges the client to
+                  on. With it off no role of another client is in the scope, so the realm's
+                  roles client scope adds no other client, such as account, to the access
+                  token's aud: set it to false, with ownAudience, for a client whose access
+                  token must name this client alone in aud.
+                type: boolean
               instanceRef:
                 description: |-
                   InstanceRef references the Instance this client is provisioned in. A
@@ -218,6 +250,16 @@ spec:
                 x-kubernetes-validations:
                 - message: instanceRef is immutable
                   rule: self == oldSelf
+              ownAudience:
+                description: |-
+                  OwnAudience, when true, makes the access token's aud name this client:
+                  the reconciler ensures an oidc-audience-mapper named own-audience on the
+                  client, with included.client.audience set to clientId, in the access
+                  token and token introspection and not in the ID token. A service that
+                  accepts this client's access tokens checks aud against clientId. When
+                  false the reconciler deletes a mapper of that name, if one is present.
+                  Keycloak serializes a single audience as a string.
+                type: boolean
               redirectUris:
                 description: RedirectURIs are the allowed OAuth2 redirect URIs for
                   the client.
@@ -248,6 +290,14 @@ spec:
                 - key
                 - name
                 type: object
+              standardFlow:
+                description: |-
+                  StandardFlow is whether the client may use the OAuth 2.0 authorization
+                  code flow, Keycloak's "standard flow". When omitted it is on, Keycloak's
+                  default for a new client, and the reconciler converges the client to on.
+                  Set it to false for a client that signs people in by the device grant
+                  alone (deviceAuthorizationGrant), so the client has no redirect at all.
+                type: boolean
               type:
                 description: |-
                   Type is the OIDC client type, public or confidential. It is immutable: a

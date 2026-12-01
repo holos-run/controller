@@ -3,6 +3,8 @@ package keycloak
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -44,6 +46,10 @@ const clientRoleMapperName = "client-roles"
 // my-project-{owner,editor,viewer} in the groups claim on login.
 const groupsClaimName = "groups"
 
+// audienceMapperName is the name of the oidc-audience-mapper this reconciler
+// ensures on a client with spec.ownAudience, and deletes from one without.
+const audienceMapperName = "own-audience"
+
 // ClientClient is the seam the Client reconciler drives Keycloak through.
 // It is the subset of internal/keycloak.Client's client, client-role,
 // protocol-mapper, and client-secret operations the reconciler needs, named as an
@@ -71,6 +77,12 @@ type ClientClient interface {
 	// named name emits clientID's client roles into the claimName claim, correcting
 	// a drifted same-named mapper.
 	EnsureClientRoleMapper(ctx context.Context, clientUUID, name, clientID, claimName string) error
+	// EnsureProtocolMapper idempotently ensures the named protocol mapper has
+	// the desired type and config, reporting whether it changed Keycloak.
+	EnsureProtocolMapper(ctx context.Context, clientUUID string, desired keycloak.ProtocolMapper) (bool, error)
+	// DeleteProtocolMapperByName deletes the named protocol mapper when one is
+	// present, reporting whether it deleted one.
+	DeleteProtocolMapperByName(ctx context.Context, clientUUID, name string) (bool, error)
 
 	// GetClientSecret returns the confidential client's generated secret value, for
 	// delivery to the consumer's Secret.
@@ -259,6 +271,17 @@ func (r *ClientReconciler) convergeThenSucceed(ctx context.Context, logger logr.
 	if err := r.ensureRoleMapper(ctx, kc, kclient, clientUUID); err != nil {
 		return r.fail(ctx, kclient, err)
 	}
+	audienceChanged, err := r.ensureAudienceMapper(ctx, kc, kclient, clientUUID)
+	if audienceChanged {
+		// Stamp the completed mutation before a later failure is returned.
+		updated = true
+	}
+	if err != nil {
+		if updated || created {
+			r.stampMutation(kclient)
+		}
+		return r.fail(ctx, kclient, err)
+	}
 	if err := r.deliverClientSecret(ctx, kc, kclient, clientUUID); err != nil {
 		return r.fail(ctx, kclient, err)
 	}
@@ -302,10 +325,49 @@ func (r *ClientReconciler) desiredClient(kclient *keycloakv1alpha1.Client) keycl
 		WebOrigins:   kclient.Spec.WebOrigins,
 		Description:  kclient.Spec.Description,
 	}
-	if public {
-		c.Attributes = map[string]string{keycloak.PKCECodeChallengeMethodAttr: keycloak.PKCEMethodS256}
+	standard, fullScope := standardFlow(kclient), fullScopeAllowed(kclient)
+	c.StandardFlowEnabled = &standard
+	c.FullScopeAllowed = &fullScope
+	set, _ := tokenAttributes(kclient)
+	if len(set) > 0 {
+		c.Attributes = set
 	}
 	return c
+}
+
+// standardFlow is spec.standardFlow, on when omitted.
+func standardFlow(kclient *keycloakv1alpha1.Client) bool {
+	return kclient.Spec.StandardFlow == nil || *kclient.Spec.StandardFlow
+}
+
+// fullScopeAllowed is spec.fullScopeAllowed, on when omitted.
+func fullScopeAllowed(kclient *keycloakv1alpha1.Client) bool {
+	return kclient.Spec.FullScopeAllowed == nil || *kclient.Spec.FullScopeAllowed
+}
+
+// tokenAttributes returns the managed client attributes to set and to remove:
+// the PKCE code-challenge method, S256 on a public client and removed from a
+// confidential one; the device grant, "true" when spec.deviceAuthorizationGrant
+// and removed otherwise; and the access token lifespan in whole seconds when
+// spec.accessTokenLifespan is set, removed otherwise.
+func tokenAttributes(kclient *keycloakv1alpha1.Client) (set map[string]string, remove []string) {
+	set = map[string]string{}
+	if kclient.Spec.Type == keycloakv1alpha1.ClientTypePublic {
+		set[keycloak.PKCECodeChallengeMethodAttr] = keycloak.PKCEMethodS256
+	} else {
+		remove = append(remove, keycloak.PKCECodeChallengeMethodAttr)
+	}
+	if kclient.Spec.DeviceAuthorizationGrant {
+		set[keycloak.DeviceAuthorizationGrantAttr] = "true"
+	} else {
+		remove = append(remove, keycloak.DeviceAuthorizationGrantAttr)
+	}
+	if d := kclient.Spec.AccessTokenLifespan; d != nil {
+		set[keycloak.AccessTokenLifespanAttr] = strconv.FormatInt(int64(d.Duration/time.Second), 10)
+	} else {
+		remove = append(remove, keycloak.AccessTokenLifespanAttr)
+	}
+	return set, remove
 }
 
 // updateClient converges the managed fields (type, redirect URIs, web origins,
@@ -322,20 +384,21 @@ func (r *ClientReconciler) updateClient(ctx context.Context, kc ClientClient, kc
 	redirects := append([]string(nil), kclient.Spec.RedirectURIs...)
 	origins := append([]string(nil), kclient.Spec.WebOrigins...)
 	desc := kclient.Spec.Description
+	standard, fullScope := standardFlow(kclient), fullScopeAllowed(kclient)
 	fields := keycloak.ClientFields{
-		Enabled:      &enabled,
-		PublicClient: &public,
-		RedirectURIs: &redirects,
-		WebOrigins:   &origins,
-		Description:  &desc, // always send: corrects drift, clears when empty
+		Enabled:             &enabled,
+		PublicClient:        &public,
+		RedirectURIs:        &redirects,
+		WebOrigins:          &origins,
+		Description:         &desc, // always send: corrects drift, clears when empty
+		StandardFlowEnabled: &standard,
+		FullScopeAllowed:    &fullScope,
 	}
-	if public {
-		fields.Attributes = map[string]string{keycloak.PKCECodeChallengeMethodAttr: keycloak.PKCEMethodS256}
-	} else {
-		// Confidential: actively clear any stale PKCE code-challenge attribute so an
-		// adopted client that previously required PKCE converges to no-PKCE.
-		fields.RemoveAttributes = []string{keycloak.PKCECodeChallengeMethodAttr}
-	}
+	// A confidential client gets any stale PKCE code-challenge attribute
+	// actively cleared, so an adopted client that previously required PKCE
+	// converges to no-PKCE; the device grant and the token lifespan are cleared
+	// the same way when the spec leaves them out.
+	fields.Attributes, fields.RemoveAttributes = tokenAttributes(kclient)
 	if existing != nil && clientMatchesDesired(existing, kclient) {
 		return false, nil
 	}
@@ -358,11 +421,25 @@ func clientMatchesDesired(existing *keycloak.OIDCClient, kclient *keycloakv1alph
 	if !sameStringSet(existing.RedirectURIs, kclient.Spec.RedirectURIs) || !sameStringSet(existing.WebOrigins, kclient.Spec.WebOrigins) {
 		return false
 	}
-	if public {
-		return existing.Attributes[keycloak.PKCECodeChallengeMethodAttr] == keycloak.PKCEMethodS256
+	// A flag Keycloak did not report is read as its default, on.
+	if (existing.StandardFlowEnabled == nil || *existing.StandardFlowEnabled) != standardFlow(kclient) {
+		return false
 	}
-	_, hasPKCE := existing.Attributes[keycloak.PKCECodeChallengeMethodAttr]
-	return !hasPKCE
+	if (existing.FullScopeAllowed == nil || *existing.FullScopeAllowed) != fullScopeAllowed(kclient) {
+		return false
+	}
+	set, remove := tokenAttributes(kclient)
+	for k, v := range set {
+		if existing.Attributes[k] != v {
+			return false
+		}
+	}
+	for _, k := range remove {
+		if _, ok := existing.Attributes[k]; ok {
+			return false
+		}
+	}
+	return true
 }
 
 func sameStringSet(a, b []string) bool {
@@ -409,6 +486,32 @@ func (r *ClientReconciler) ensureRoleMapper(ctx context.Context, kc ClientClient
 		return fmt.Errorf("ensuring client-role mapper on Keycloak client %q: %w", kclient.Spec.ClientID, err)
 	}
 	return nil
+}
+
+// ensureAudienceMapper ensures the own-audience oidc-audience-mapper, which
+// puts this client's clientId in the access token's aud, when spec.ownAudience
+// is set, and deletes a mapper of that name when it is not. It reports whether
+// it changed Keycloak.
+func (r *ClientReconciler) ensureAudienceMapper(ctx context.Context, kc ClientClient, kclient *keycloakv1alpha1.Client, clientUUID string) (bool, error) {
+	if !kclient.Spec.OwnAudience {
+		deleted, err := kc.DeleteProtocolMapperByName(ctx, clientUUID, audienceMapperName)
+		recordKeycloakAPI(opDeleteAudienceMapper, err)
+		if err != nil {
+			return false, fmt.Errorf("deleting audience mapper on Keycloak client %q: %w", kclient.Spec.ClientID, err)
+		}
+		return deleted, nil
+	}
+	changed, err := kc.EnsureProtocolMapper(ctx, clientUUID, keycloak.ProtocolMapper{
+		Name:           audienceMapperName,
+		Protocol:       "openid-connect",
+		ProtocolMapper: keycloak.ProtocolMapperAudience,
+		Config:         keycloak.AudienceMapperConfig(kclient.Spec.ClientID),
+	})
+	recordKeycloakAPI(opEnsureAudienceMapper, err)
+	if err != nil {
+		return changed, fmt.Errorf("ensuring audience mapper on Keycloak client %q: %w", kclient.Spec.ClientID, err)
+	}
+	return changed, nil
 }
 
 // deliverClientSecret delivers a confidential client's generated secret to the
