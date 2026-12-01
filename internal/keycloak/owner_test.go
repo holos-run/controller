@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"slices"
 	"testing"
 )
 
@@ -119,5 +120,173 @@ func TestSetUserAttributeReportsWhetherStored(t *testing.T) {
 				t.Errorf("PUT %s = %v, want [uid-1]", OwnerUIDAttr, attrs[OwnerUIDAttr])
 			}
 		})
+	}
+}
+
+// groupAttributeServer serves GET and PUT of group g1, starting from the given
+// attributes JSON, and records each PUT body.
+func groupAttributeServer(t *testing.T, attrs string) (*muxHandler, *[]map[string]any) {
+	t.Helper()
+	var puts []map[string]any
+	m := &muxHandler{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){
+		"GET " + groupsBase + "/g1": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"g1","name":"owner","path":"/p/owner","attributes":`+attrs+`}`)
+		},
+		"PUT " + groupsBase + "/g1": func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			puts = append(puts, decodeJSONObject(t, body))
+			w.WriteHeader(http.StatusNoContent)
+		},
+	}}
+	return m, &puts
+}
+
+func attrList(t *testing.T, put map[string]any, key string) []string {
+	t.Helper()
+	attrs, _ := put["attributes"].(map[string]any)
+	raw, ok := attrs[key]
+	if !ok {
+		return nil
+	}
+	list, _ := raw.([]any)
+	out := make([]string, 0, len(list))
+	for _, v := range list {
+		s, _ := v.(string)
+		out = append(out, s)
+	}
+	return out
+}
+
+func TestAddGroupAttributeValueAppendsAndKeepsOthers(t *testing.T) {
+	m, puts := groupAttributeServer(t, `{"holos.run/owner-uid":["uid-1"],"temporal":["ns-a"],"team":["ops"]}`)
+	c, _ := newTestClient(t, m)
+	added, err := c.AddGroupAttributeValue(context.Background(), "g1", "temporal", "ns-b")
+	if err != nil {
+		t.Fatalf("AddGroupAttributeValue: %v", err)
+	}
+	if !added || len(*puts) != 1 {
+		t.Fatalf("added = %v, puts = %d; want true, 1", added, len(*puts))
+	}
+	put := (*puts)[0]
+	if put["name"] != "owner" {
+		t.Errorf("name not passed through: %v", put)
+	}
+	if got := attrList(t, put, "temporal"); !slices.Equal(got, []string{"ns-a", "ns-b"}) {
+		t.Errorf("temporal = %v, want [ns-a ns-b]", got)
+	}
+	if got := attrList(t, put, OwnerUIDAttr); !slices.Equal(got, []string{"uid-1"}) {
+		t.Errorf("%s = %v, want [uid-1]", OwnerUIDAttr, got)
+	}
+	if got := attrList(t, put, "team"); !slices.Equal(got, []string{"ops"}) {
+		t.Errorf("team = %v, want [ops]", got)
+	}
+}
+
+func TestAddGroupAttributeValueCreatesKey(t *testing.T) {
+	m, puts := groupAttributeServer(t, `null`)
+	c, _ := newTestClient(t, m)
+	added, err := c.AddGroupAttributeValue(context.Background(), "g1", "temporal", "ns-a")
+	if err != nil || !added {
+		t.Fatalf("AddGroupAttributeValue = %v, %v; want true, nil", added, err)
+	}
+	if got := attrList(t, (*puts)[0], "temporal"); !slices.Equal(got, []string{"ns-a"}) {
+		t.Errorf("temporal = %v, want [ns-a]", got)
+	}
+}
+
+func TestAddGroupAttributeValuePresentDoesNotWrite(t *testing.T) {
+	m, puts := groupAttributeServer(t, `{"temporal":["ns-a","ns-b"]}`)
+	c, _ := newTestClient(t, m)
+	added, err := c.AddGroupAttributeValue(context.Background(), "g1", "temporal", "ns-b")
+	if err != nil || added {
+		t.Fatalf("AddGroupAttributeValue = %v, %v; want false, nil", added, err)
+	}
+	if len(*puts) != 0 {
+		t.Errorf("wrote the group %d times, want 0", len(*puts))
+	}
+}
+
+func TestRemoveGroupAttributeValueKeepsOtherValues(t *testing.T) {
+	m, puts := groupAttributeServer(t, `{"holos.run/owner-uid":["uid-1"],"temporal":["ns-a","ns-b"]}`)
+	c, _ := newTestClient(t, m)
+	removed, err := c.RemoveGroupAttributeValue(context.Background(), "g1", "temporal", "ns-a")
+	if err != nil || !removed {
+		t.Fatalf("RemoveGroupAttributeValue = %v, %v; want true, nil", removed, err)
+	}
+	put := (*puts)[0]
+	if got := attrList(t, put, "temporal"); !slices.Equal(got, []string{"ns-b"}) {
+		t.Errorf("temporal = %v, want [ns-b]", got)
+	}
+	if got := attrList(t, put, OwnerUIDAttr); !slices.Equal(got, []string{"uid-1"}) {
+		t.Errorf("%s = %v, want [uid-1]", OwnerUIDAttr, got)
+	}
+}
+
+func TestRemoveGroupAttributeValueRemovesEmptyKey(t *testing.T) {
+	m, puts := groupAttributeServer(t, `{"holos.run/owner-uid":["uid-1"],"temporal":["ns-a"]}`)
+	c, _ := newTestClient(t, m)
+	removed, err := c.RemoveGroupAttributeValue(context.Background(), "g1", "temporal", "ns-a")
+	if err != nil || !removed {
+		t.Fatalf("RemoveGroupAttributeValue = %v, %v; want true, nil", removed, err)
+	}
+	attrs, _ := (*puts)[0]["attributes"].(map[string]any)
+	if _, ok := attrs["temporal"]; ok {
+		t.Errorf("temporal key kept with an empty list: %v", attrs)
+	}
+	if got := attrList(t, (*puts)[0], OwnerUIDAttr); !slices.Equal(got, []string{"uid-1"}) {
+		t.Errorf("%s = %v, want [uid-1]", OwnerUIDAttr, got)
+	}
+}
+
+func TestRemoveGroupAttributeValueAbsentDoesNotWrite(t *testing.T) {
+	m, puts := groupAttributeServer(t, `{"temporal":["ns-b"]}`)
+	c, _ := newTestClient(t, m)
+	removed, err := c.RemoveGroupAttributeValue(context.Background(), "g1", "temporal", "ns-a")
+	if err != nil || removed {
+		t.Fatalf("RemoveGroupAttributeValue = %v, %v; want false, nil", removed, err)
+	}
+	if len(*puts) != 0 {
+		t.Errorf("wrote the group %d times, want 0", len(*puts))
+	}
+}
+
+func TestGroupAttributeValueMissingGroupIsNotFound(t *testing.T) {
+	m := &muxHandler{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){
+		"GET " + groupsBase + "/g1": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		},
+	}}
+	c, _ := newTestClient(t, m)
+	if _, err := c.AddGroupAttributeValue(context.Background(), "g1", "k", "v"); !IsNotFound(err) {
+		t.Errorf("AddGroupAttributeValue error = %v, want NotFound", err)
+	}
+	if _, err := c.RemoveGroupAttributeValue(context.Background(), "g1", "k", "v"); !IsNotFound(err) {
+		t.Errorf("RemoveGroupAttributeValue error = %v, want NotFound", err)
+	}
+}
+
+func TestAttributeValueListHelpers(t *testing.T) {
+	in := []string{"a", "b"}
+	if got, ok := AddAttributeValue(in, "c"); !ok || !slices.Equal(got, []string{"a", "b", "c"}) {
+		t.Errorf("AddAttributeValue(c) = %v, %v", got, ok)
+	}
+	if got, ok := AddAttributeValue(in, "a"); ok || !slices.Equal(got, in) {
+		t.Errorf("AddAttributeValue(a) = %v, %v", got, ok)
+	}
+	if got, ok := AddAttributeValue(nil, "a"); !ok || !slices.Equal(got, []string{"a"}) {
+		t.Errorf("AddAttributeValue(nil, a) = %v, %v", got, ok)
+	}
+	if got, ok := RemoveAttributeValue([]string{"a", "b", "a"}, "a"); !ok || !slices.Equal(got, []string{"b"}) {
+		t.Errorf("RemoveAttributeValue(a) = %v, %v", got, ok)
+	}
+	if got, ok := RemoveAttributeValue(in, "z"); ok || !slices.Equal(got, in) {
+		t.Errorf("RemoveAttributeValue(z) = %v, %v", got, ok)
+	}
+	if got, ok := RemoveAttributeValue([]string{"a"}, "a"); !ok || len(got) != 0 {
+		t.Errorf("RemoveAttributeValue(last) = %v, %v", got, ok)
+	}
+	if !slices.Equal(in, []string{"a", "b"}) {
+		t.Errorf("input modified: %v", in)
 	}
 }

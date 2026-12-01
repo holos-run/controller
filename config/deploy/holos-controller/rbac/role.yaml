@@ -50,6 +50,7 @@ rules:
   - keycloak.holos.run
   resources:
   - clients
+  - groupattributes
   - groupmemberships
   - groups
   - instances
@@ -66,6 +67,7 @@ rules:
   - keycloak.holos.run
   resources:
   - clients/finalizers
+  - groupattributes/finalizers
   - groupmemberships/finalizers
   - groups/finalizers
   - instances/finalizers
@@ -76,6 +78,7 @@ rules:
   - keycloak.holos.run
   resources:
   - clients/status
+  - groupattributes/status
   - groupmemberships/status
   - groups/status
   - instances/status

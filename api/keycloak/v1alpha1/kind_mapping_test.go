@@ -62,7 +62,8 @@ var keycloakAdminEventResourceTypes = map[string]struct{}{
 // resource represented by an admin-event ResourceType. Every entry must name a
 // registered Kind and carry a justification so exceptions remain explicit.
 var kindMappingExceptions = map[string]string{
-	"Instance": "connection/validator resource for a Keycloak server and realm; no upstream admin-event resource type",
+	"Instance":       "connection/validator resource for a Keycloak server and realm; no upstream admin-event resource type",
+	"GroupAttribute": "one value of one attribute on a Keycloak group; Keycloak reports an attribute change as an UPDATE of the GROUP resource type and has no attribute resource type",
 }
 
 func TestKeycloakKindsMapToAdminEventResourceTypes(t *testing.T) {

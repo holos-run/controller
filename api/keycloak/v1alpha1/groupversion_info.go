@@ -4,7 +4,7 @@
 // The group models the per-project, tenant-facing Keycloak identity primitives
 // the platform provisions on a project's behalf — Instance (a
 // centrally-managed reference to one Keycloak target), Group,
-// GroupMembership, User, and Client — as Kubernetes
+// GroupMembership, GroupAttribute, User, and Client — as Kubernetes
 // custom resources reconciled by the holos-controller. It is
 // the second API group the controller owns, alongside quay.holos.run.
 //

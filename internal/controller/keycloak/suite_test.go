@@ -179,6 +179,24 @@ func newMembershipReconciler(fake *fakeClient, namespace string) (*MembershipRec
 	return r, recorder
 }
 
+// newGroupAttributeReconciler builds a GroupAttributeReconciler wired to the
+// envtest client and a recording event recorder, injecting the supplied fake
+// via a factory.
+func newGroupAttributeReconciler(fake *fakeClient, namespace string) (*GroupAttributeReconciler, *record.FakeRecorder) {
+	recorder := record.NewFakeRecorder(64)
+	r := &GroupAttributeReconciler{
+		Client:    shared.k8sClient,
+		APIReader: shared.k8sClient,
+		Recorder:  recorder,
+		Namespace: namespace,
+		NewClient: func(cred *keycloakCredential, url, realm string, caBundle []byte) GroupAttributeClient {
+			fake.gotCABundle = caBundle
+			return fake
+		},
+	}
+	return r, recorder
+}
+
 // newClientReconciler builds a ClientReconciler wired to the envtest client and a
 // recording event recorder, injecting the supplied fake via a factory.
 func newClientReconciler(fake *fakeClient, namespace string) (*ClientReconciler, *record.FakeRecorder) {

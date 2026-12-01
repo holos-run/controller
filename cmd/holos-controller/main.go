@@ -88,9 +88,9 @@ import (
 // +kubebuilder:rbac:groups=quay.holos.run,resources=organizations;repositories,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=quay.holos.run,resources=organizations/status;repositories/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=quay.holos.run,resources=organizations/finalizers;repositories/finalizers,verbs=update
-// +kubebuilder:rbac:groups=keycloak.holos.run,resources=instances;groups;groupmemberships;users;clients,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=keycloak.holos.run,resources=instances/status;groups/status;groupmemberships/status;users/status;clients/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=keycloak.holos.run,resources=instances/finalizers;groups/finalizers;groupmemberships/finalizers;users/finalizers;clients/finalizers,verbs=update
+// +kubebuilder:rbac:groups=keycloak.holos.run,resources=instances;groups;groupmemberships;groupattributes;users;clients,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=keycloak.holos.run,resources=instances/status;groups/status;groupmemberships/status;groupattributes/status;users/status;clients/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=keycloak.holos.run,resources=instances/finalizers;groups/finalizers;groupmemberships/finalizers;groupattributes/finalizers;users/finalizers;clients/finalizers,verbs=update
 // +kubebuilder:rbac:groups=security.holos.run,resources=referencegrants,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
@@ -259,6 +259,16 @@ func main() {
 		Client: mgr.GetClient(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "GroupMembership")
+		os.Exit(1)
+	}
+
+	// Register the GroupAttribute reconciler. It adds one value to one
+	// attribute key of a Group's Keycloak group, and runs one worker so two
+	// GroupAttributes on the same group never drop each other's value.
+	if err := (&keycloakcontroller.GroupAttributeReconciler{
+		Client: mgr.GetClient(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "GroupAttribute")
 		os.Exit(1)
 	}
 

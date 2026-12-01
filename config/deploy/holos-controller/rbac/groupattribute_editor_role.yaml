@@ -1,0 +1,20 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: groupattribute-editor-role
+# Deliberately not aggregated to admin/edit yet: tenants need rendered-object
+# admission protection before they receive write access to this Kind.
+rules:
+  - apiGroups:
+      - keycloak.holos.run
+    resources:
+      - groupattributes
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
