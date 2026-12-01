@@ -1,8 +1,9 @@
 # holos-controller
 
 A Kubernetes controller that manages Quay organizations and repositories and
-Keycloak instances, groups, memberships, users and clients from custom
-resources, with cross-namespace references authorized by ReferenceGrants.
+Keycloak instances, groups, memberships, group attributes, users and clients
+from custom resources, with cross-namespace references authorized by
+ReferenceGrants.
 
 | What | Name |
 | --- | --- |
@@ -26,13 +27,20 @@ gh attestation verify oci://ghcr.io/holos-run/holos-controller:vX.Y.Z --repo hol
 | Group | Kinds |
 | --- | --- |
 | `quay.holos.run/v1alpha1` | `Organization`, `Repository` |
-| `keycloak.holos.run/v1alpha1` | `Instance`, `Group`, `GroupMembership`, `User`, `Client` |
+| `keycloak.holos.run/v1alpha1` | `Instance`, `Group`, `GroupMembership`, `GroupAttribute`, `User`, `Client` |
 | `security.holos.run/v1alpha1` | `ReferenceGrant` |
 
 `kubectl explain` describes every field; the API types are under `api/`. A
 reference from a custom resource to one in another namespace is honored only
 when a `ReferenceGrant` in the referent namespace allows it; without one the
 referrer reports `Ready=False`.
+
+A `GroupAttribute` adds one value to the list of one attribute key on the
+Keycloak group of a `Group`, and removes only that value when it is deleted,
+so several resources can share a key without patching the `Group`. Keycloak's
+group update replaces the whole attribute map and has no ETag, so the
+controller rechecks each `GroupAttribute` every five minutes and puts back a
+value another writer dropped.
 
 The controller reads its Quay and Keycloak admin credentials from Secrets in
 its own namespace, `holos-controller-quay-creds` and

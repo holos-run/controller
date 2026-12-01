@@ -105,6 +105,9 @@ type fakeClient struct {
 	// by SetUserAttribute / SetGroupAttribute.
 	setUserAttributeErr  error
 	setGroupAttributeErr error
+	// addGroupAttributeValueErr, when non-nil, is returned by
+	// AddGroupAttributeValue to simulate a Keycloak failure.
+	addGroupAttributeValueErr error
 	// hideOwnerMarker leaves OwnerUIDAttr out of every client, group and user
 	// the fake returns, so a test exercises the reconcilers without the owner
 	// marker: only their reads of the resource can keep the record of a create.
@@ -314,6 +317,80 @@ func (f *fakeClient) SetGroupAttribute(ctx context.Context, groupID, key, value 
 	attrs[key] = []string{value}
 	f.groupAttrs[groupID] = attrs
 	return nil
+}
+
+// AddGroupAttributeValue models the lossless read-modify-write of one value
+// into the key's list: the other keys and values are kept.
+func (f *fakeClient) AddGroupAttributeValue(ctx context.Context, groupID, key, value string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("AddGroupAttributeValue:" + groupID + "/" + key + "=" + value)
+	if f.addGroupAttributeValueErr != nil {
+		return false, f.addGroupAttributeValueErr
+	}
+	if !f.groupIDExists(groupID) {
+		return false, notFoundErr("/groups/" + groupID)
+	}
+	attrs := maps.Clone(f.groupAttrs[groupID])
+	if attrs == nil {
+		attrs = map[string][]string{}
+	}
+	next, added := keycloak.AddAttributeValue(attrs[key], value)
+	if !added {
+		return false, nil
+	}
+	attrs[key] = next
+	f.groupAttrs[groupID] = attrs
+	return true, nil
+}
+
+// RemoveGroupAttributeValue models the lossless removal of one value from
+// the key's list, removing the key when its list becomes empty.
+func (f *fakeClient) RemoveGroupAttributeValue(ctx context.Context, groupID, key, value string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("RemoveGroupAttributeValue:" + groupID + "/" + key + "=" + value)
+	if !f.groupIDExists(groupID) {
+		return false, notFoundErr("/groups/" + groupID)
+	}
+	attrs := maps.Clone(f.groupAttrs[groupID])
+	next, removed := keycloak.RemoveAttributeValue(attrs[key], value)
+	if !removed {
+		return false, nil
+	}
+	if len(next) == 0 {
+		delete(attrs, key)
+	} else {
+		attrs[key] = next
+	}
+	f.groupAttrs[groupID] = attrs
+	return true, nil
+}
+
+// groupAttributeValues returns a copy of the group's list for key, and
+// whether the key is present.
+func (f *fakeClient) groupAttributeValues(groupID, key string) ([]string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.groupAttrs[groupID][key]
+	return append([]string(nil), v...), ok
+}
+
+// setGroupAttributeValuesDirect replaces the group's list for key, modeling
+// another writer; an empty list removes the key.
+func (f *fakeClient) setGroupAttributeValuesDirect(groupID, key string, values []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	attrs := maps.Clone(f.groupAttrs[groupID])
+	if attrs == nil {
+		attrs = map[string][]string{}
+	}
+	if len(values) == 0 {
+		delete(attrs, key)
+	} else {
+		attrs[key] = append([]string(nil), values...)
+	}
+	f.groupAttrs[groupID] = attrs
 }
 
 // groupAttribute returns the first value of the group's attribute key.

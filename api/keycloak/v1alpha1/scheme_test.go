@@ -22,6 +22,7 @@ func TestAddToSchemeRegistersKinds(t *testing.T) {
 		"Instance", "InstanceList",
 		"Group", "GroupList",
 		"GroupMembership", "GroupMembershipList",
+		"GroupAttribute", "GroupAttributeList",
 		"User", "UserList",
 		"Client", "ClientList",
 	} {
