@@ -34,6 +34,9 @@ type fakeClient struct {
 	groups map[string]string
 	// nextGroupID is the monotonically-increasing source of synthetic group UUIDs.
 	nextGroupID int
+	// groupAttrs holds, per group UUID, the group's attributes: set by a create
+	// that carries them and by SetGroupAttribute, read back by GetGroup.
+	groupAttrs map[string]map[string][]string
 
 	// clients maps a clientId to its synthetic UUID, modeling FindClientByClientID.
 	clients map[string]string
@@ -93,6 +96,11 @@ type fakeClient struct {
 	users map[string]*keycloak.User
 	// nextUserID is the monotonically-increasing source of synthetic user UUIDs.
 	nextUserID int
+	// dropUserAttributes models a realm whose user profile drops unmanaged
+	// attributes: a create keeps none, and SetUserAttribute stores nothing.
+	dropUserAttributes bool
+	// setUserAttributeCount counts SetUserAttribute calls.
+	setUserAttributeCount int
 	// createUserCount counts CreateUser calls, so a test asserts a present user is
 	// reused rather than duplicated (no second create).
 	createUserCount int
@@ -163,6 +171,7 @@ func newFakeClient(existingGroups ...string) *fakeClient {
 	f := &fakeClient{
 		realmReachable:       true,
 		groups:               map[string]string{},
+		groupAttrs:           map[string]map[string][]string{},
 		clients:              map[string]string{},
 		clientObjects:        map[string]keycloak.OIDCClient{},
 		clientRoles:          map[string]string{},
@@ -244,7 +253,7 @@ func (f *fakeClient) GetGroupByPath(ctx context.Context, path string) (*keycloak
 	return &keycloak.Group{ID: id, Path: normPath(path)}, nil
 }
 
-func (f *fakeClient) EnsureGroupByPathCreated(ctx context.Context, path string) (string, bool, error) {
+func (f *fakeClient) EnsureGroupByPathCreatedWithAttributes(ctx context.Context, path string, leafAttributes map[string][]string) (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("Ensure:" + normPath(path))
@@ -255,7 +264,66 @@ func (f *fakeClient) EnsureGroupByPathCreated(ctx context.Context, path string) 
 		// Already present: not created by this call (the race / pre-exists case).
 		return id, false, nil
 	}
-	return f.addGroup(path), true, nil
+	id := f.addGroup(path)
+	if len(leafAttributes) > 0 {
+		f.groupAttrs[id] = maps.Clone(leafAttributes)
+	}
+	return id, true, nil
+}
+
+func (f *fakeClient) GetGroup(ctx context.Context, id string) (*keycloak.Group, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("GetGroup:" + id)
+	for path, groupID := range f.groups {
+		if groupID == id {
+			return &keycloak.Group{ID: id, Path: path, Attributes: maps.Clone(f.groupAttrs[id])}, nil
+		}
+	}
+	return nil, notFoundErr("/groups/" + id)
+}
+
+// SetGroupAttribute models Keycloak's group update with the fetched
+// representation: the key is merged into the attributes and the others kept.
+func (f *fakeClient) SetGroupAttribute(ctx context.Context, groupID, key, value string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("SetGroupAttribute:" + groupID + "/" + key)
+	if !f.groupIDExists(groupID) {
+		return notFoundErr("/groups/" + groupID)
+	}
+	attrs := maps.Clone(f.groupAttrs[groupID])
+	if attrs == nil {
+		attrs = map[string][]string{}
+	}
+	attrs[key] = []string{value}
+	f.groupAttrs[groupID] = attrs
+	return nil
+}
+
+// groupAttribute returns the first value of the group's attribute key.
+func (f *fakeClient) groupAttribute(groupID, key string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return keycloak.AttributeValue(f.groupAttrs[groupID], key)
+}
+
+// setGroupAttributeDirect sets or, with an empty value, removes one attribute
+// of the group, modeling an out-of-band change or a group created before the
+// marker existed.
+func (f *fakeClient) setGroupAttributeDirect(groupID, key, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	attrs := maps.Clone(f.groupAttrs[groupID])
+	if attrs == nil {
+		attrs = map[string][]string{}
+	}
+	if value == "" {
+		delete(attrs, key)
+	} else {
+		attrs[key] = []string{value}
+	}
+	f.groupAttrs[groupID] = attrs
 }
 
 func (f *fakeClient) DeleteGroupByPathIfExists(ctx context.Context, path string) error {
@@ -442,6 +510,26 @@ func (f *fakeClient) seedClient(clientID, uuid string) {
 	f.clientObjects[clientID] = keycloak.OIDCClient{ID: uuid, ClientID: clientID}
 }
 
+// setClientAttributeDirect sets or, with an empty value, removes one attribute
+// of the client, modeling an out-of-band change, a client created before the
+// owner marker existed, or one another resource created.
+func (f *fakeClient) setClientAttributeDirect(clientID, key, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.clientObjects[clientID]
+	attrs := maps.Clone(c.Attributes)
+	if attrs == nil {
+		attrs = map[string]string{}
+	}
+	if value == "" {
+		delete(attrs, key)
+	} else {
+		attrs[key] = value
+	}
+	c.Attributes = attrs
+	f.clientObjects[clientID] = c
+}
+
 // seedClientDescription sets a client's current description by UUID, modeling a
 // console-set (drifted) description on a pre-existing client.
 func (f *fakeClient) seedClientDescription(clientUUID, description string) {
@@ -519,6 +607,7 @@ func (f *fakeClient) FindUserByEmail(ctx context.Context, email string) (*keyclo
 		return nil, nil
 	}
 	cp := *u
+	cp.Attributes = maps.Clone(u.Attributes)
 	return &cp, nil
 }
 
@@ -534,6 +623,10 @@ func (f *fakeClient) CreateUser(ctx context.Context, user keycloak.User) (string
 	id := "usr-" + strconv.Itoa(f.nextUserID)
 	stored := user
 	stored.ID = id
+	stored.Attributes = maps.Clone(user.Attributes)
+	if f.dropUserAttributes {
+		stored.Attributes = nil
+	}
 	f.users[user.Email] = &stored
 	return id, nil
 }
@@ -708,6 +801,59 @@ func (f *fakeClient) setFederatedSubject(userID, provider, subject string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.federatedLinks[userID+"/"+provider] = subject
+}
+
+func (f *fakeClient) SetUserAttribute(ctx context.Context, userID, key, value string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("SetUserAttribute:" + userID + "/" + key)
+	f.setUserAttributeCount++
+	for _, u := range f.users {
+		if u.ID != userID {
+			continue
+		}
+		if f.dropUserAttributes {
+			return false, nil
+		}
+		attrs := maps.Clone(u.Attributes)
+		if attrs == nil {
+			attrs = map[string][]string{}
+		}
+		attrs[key] = []string{value}
+		u.Attributes = attrs
+		return true, nil
+	}
+	return false, notFoundErr("/users/" + userID)
+}
+
+// userAttribute returns the first value of the attribute key on the user with
+// the email.
+func (f *fakeClient) userAttribute(email, key string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[email]
+	if !ok {
+		return ""
+	}
+	return keycloak.AttributeValue(u.Attributes, key)
+}
+
+// setUserAttributeDirect sets or, with an empty value, removes one attribute
+// of the user, modeling an out-of-band change.
+func (f *fakeClient) setUserAttributeDirect(email, key, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u := f.users[email]
+	attrs := maps.Clone(u.Attributes)
+	if attrs == nil {
+		attrs = map[string][]string{}
+	}
+	if value == "" {
+		delete(attrs, key)
+	} else {
+		attrs[key] = []string{value}
+	}
+	u.Attributes = attrs
 }
 
 // --- Client reconciler seam ---

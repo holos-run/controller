@@ -67,8 +67,11 @@ func (r *MembershipReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	logger := log.FromContext(ctx)
 	defer func() { recordReconcile(kindMembership, retErr) }()
 
+	// Read the resource from the API server, not the cache: a cached copy can
+	// lag the status the previous reconcile wrote, and a status computed from it
+	// would overwrite that write.
 	membership := &keycloakv1alpha1.GroupMembership{}
-	if err := r.Get(ctx, req.NamespacedName, membership); err != nil {
+	if err := r.APIReader.Get(ctx, req.NamespacedName, membership); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -595,7 +598,7 @@ func (r *MembershipReconciler) removeFinalizer(ctx context.Context, membership *
 func (r *MembershipReconciler) updateStatus(ctx context.Context, membership *keycloakv1alpha1.GroupMembership) error {
 	base := membership.DeepCopy()
 	membership.Status.ObservedGeneration = membership.Generation
-	return ctrlshared.PatchStatus(ctx, r.Client, base, membership, "GroupMembership")
+	return ctrlshared.PatchStatusFrom(ctx, r.APIReader, r.Client, base, membership, "GroupMembership")
 }
 
 func (r *MembershipReconciler) SetupWithManager(mgr ctrl.Manager) error {

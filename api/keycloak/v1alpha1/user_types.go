@@ -232,7 +232,11 @@ type UserStatus struct {
 	// Created records whether this CR created the Keycloak user (true) versus
 	// adopted a pre-existing record of the same email (false). It is the
 	// controller-managed owner record persisted on status; the finalizer deletes
-	// the Keycloak user only when Created is true.
+	// the Keycloak user only when Created is true. A user this resource creates
+	// also carries the attribute holos.run/owner-uid set to this resource's UID,
+	// where the realm's user profile keeps unmanaged attributes, so the record of
+	// the create survives a lost status write: a user with that attribute is
+	// treated as created by this resource, and one carrying another UID is not.
 	//
 	// +optional
 	Created bool `json:"created,omitempty"`

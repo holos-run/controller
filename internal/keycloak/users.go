@@ -31,6 +31,10 @@ type User struct {
 	// flag) lets first-broker-login auto-link without a verification step. No
 	// omitempty so an explicit false is sent.
 	EmailVerified bool `json:"emailVerified"`
+	// Attributes are the user's attributes, each key holding a list of values.
+	// A user search that is not brief returns them, and CreateUser sends them
+	// when set; the controller reads and writes OwnerUIDAttr through them.
+	Attributes map[string][]string `json:"attributes,omitempty"`
 }
 
 // FederatedIdentity is the link between a local user and an external identity

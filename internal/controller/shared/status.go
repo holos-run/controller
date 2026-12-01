@@ -17,14 +17,31 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// PatchStatus writes obj's status to the status subresource, retrying on a
+// resourceVersion conflict from a fresh read of the object through c. It is
+// PatchStatusFrom with c as the reader.
 func PatchStatus(ctx context.Context, c client.Client, base, obj client.Object, resource string) error {
+	return PatchStatusFrom(ctx, c, c, base, obj, resource)
+}
+
+// PatchStatusFrom writes obj's whole status to the status subresource. Each
+// attempt reads the object through reader into base, sets base's status to
+// obj's and updates it through c, retrying on a resourceVersion conflict.
+// Because the write replaces the status, obj's status must be computed from a
+// current read of the object: a reconciler that reads its resource from a
+// cache can compute it from a status older than the one its previous reconcile
+// wrote, and this write then discards that newer status. Pass the manager's
+// non-caching APIReader as reader, and read the resource with it at the start
+// of the reconcile, so neither the retry nor the reconcile works from a stale
+// copy.
+func PatchStatusFrom(ctx context.Context, reader client.Reader, c client.Client, base, obj client.Object, resource string) error {
 	desiredStatus, err := statusSnapshot(obj)
 	if err != nil {
 		return fmt.Errorf("reading desired %s status: %w", resource, err)
 	}
 	key := client.ObjectKeyFromObject(obj)
 	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		if err := c.Get(ctx, key, base); err != nil {
+		if err := reader.Get(ctx, key, base); err != nil {
 			if apierrors.IsNotFound(err) {
 				return nil
 			}

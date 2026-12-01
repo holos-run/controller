@@ -170,8 +170,11 @@ func (r *RepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// path produced it.
 	defer func() { recordReconcile(kindRepository, retErr) }()
 
+	// Read the resource from the API server, not the cache: a cached copy can
+	// lag the status the previous reconcile wrote, and a status computed from it
+	// would overwrite that write.
 	repo := &quayv1alpha1.Repository{}
-	if err := r.Get(ctx, req.NamespacedName, repo); err != nil {
+	if err := r.APIReader.Get(ctx, req.NamespacedName, repo); err != nil {
 		// Not found: the CR was deleted and its finalizer already ran.
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -1178,7 +1181,7 @@ func (r *RepositoryReconciler) failErr(ctx context.Context, repo *quayv1alpha1.R
 func (r *RepositoryReconciler) updateStatus(ctx context.Context, repo *quayv1alpha1.Repository) error {
 	base := repo.DeepCopy()
 	repo.Status.ObservedGeneration = repo.Generation
-	return ctrlshared.PatchStatus(ctx, r.Client, base, repo, "Repository")
+	return ctrlshared.PatchStatusFrom(ctx, r.APIReader, r.Client, base, repo, "Repository")
 }
 
 // SetupWithManager wires the reconciler into the manager: it watches Repository

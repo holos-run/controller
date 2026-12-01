@@ -55,7 +55,15 @@ type GroupClient interface {
 	// this call (false when it already existed or a concurrent creator won a 409
 	// race). The created flag is the claim-model signal that lets the reconciler
 	// avoid seizing a group another actor created in the race window.
-	EnsureGroupByPathCreated(ctx context.Context, path string) (string, bool, error)
+	//
+	// The leaf, when this call creates it, is created with leafAttributes, so the
+	// reconciler's OwnerUIDAttr marker is on the group from the moment it exists.
+	EnsureGroupByPathCreatedWithAttributes(ctx context.Context, path string, leafAttributes map[string][]string) (string, bool, error)
+	// GetGroup fetches the group by UUID with its attributes, which the
+	// reconciler reads for the OwnerUIDAttr marker.
+	GetGroup(ctx context.Context, id string) (*keycloak.Group, error)
+	// SetGroupAttribute sets one attribute of the group, keeping its others.
+	SetGroupAttribute(ctx context.Context, groupID, key, value string) error
 	// DeleteGroupByPathIfExists deletes the group at the path, treating an
 	// already-absent group as success (idempotent) — the finalizer's cleanup.
 	DeleteGroupByPathIfExists(ctx context.Context, path string) error
@@ -159,8 +167,11 @@ func (r *GroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	logger := log.FromContext(ctx)
 	defer func() { recordReconcile(kindGroup, retErr) }()
 
+	// Read the resource from the API server, not the cache: a cached copy can
+	// lag the status the previous reconcile wrote, and a status computed from it
+	// would overwrite that write, losing status.created.
 	group := &keycloakv1alpha1.Group{}
-	if err := r.Get(ctx, req.NamespacedName, group); err != nil {
+	if err := r.APIReader.Get(ctx, req.NamespacedName, group); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -221,7 +232,8 @@ func (r *GroupReconciler) reconcileNormal(ctx context.Context, logger logr.Logge
 // against the claim model (reconcileExisting: adopt or Conflict) rather than being
 // silently seized despite spec.adopt=false.
 func (r *GroupReconciler) reconcileCreate(ctx context.Context, logger logr.Logger, kc GroupClient, instance *keycloakv1alpha1.Instance, group *keycloakv1alpha1.Group) (ctrl.Result, error) {
-	groupID, created, err := kc.EnsureGroupByPathCreated(ctx, group.Spec.Path)
+	groupID, created, err := kc.EnsureGroupByPathCreatedWithAttributes(ctx, group.Spec.Path,
+		map[string][]string{keycloak.OwnerUIDAttr: {string(group.UID)}})
 	recordKeycloakAPI(opEnsureGroupByPath, err)
 	if err != nil {
 		return r.fail(ctx, group, fmt.Errorf("creating Keycloak group %q: %w", group.Spec.Path, err))
@@ -250,6 +262,28 @@ func (r *GroupReconciler) reconcileExisting(ctx context.Context, logger logr.Log
 		return r.fail(ctx, group, err)
 	}
 
+	// Read the owner marker of every group this resource did not adopt: it
+	// tells a group this resource created from a foreign one when the status
+	// write that recorded the create was lost, and shows a created group that
+	// still needs the marker.
+	marked := false
+	if !group.Status.Adopted {
+		current, err := kc.GetGroup(ctx, groupID)
+		recordKeycloakAPI(opGetGroup, err)
+		if err != nil {
+			return r.fail(ctx, group, fmt.Errorf("reading Keycloak group %q: %w", group.Spec.Path, err))
+		}
+		marked = keycloak.AttributeValue(current.Attributes, keycloak.OwnerUIDAttr) == string(group.UID)
+	}
+	if !group.Status.Created && !group.Status.Adopted && marked {
+		// The group carries this resource's UID: this resource created it, and
+		// the status write that recorded the create was lost. Claim it as created.
+		group.Status.Created = true
+		group.Status.GroupID = groupID
+		return r.reconcileMembershipThenSucceed(ctx, logger, kc, instance, group, groupID, false, ReasonCreated,
+			fmt.Sprintf("reconciled Keycloak group %q, which carries this resource's %s attribute", group.Spec.Path, keycloak.OwnerUIDAttr))
+	}
+
 	// Already claimed by this CR (created or adopted): confirm the group at the path
 	// is still the same object (UUID match) before reconciling it. The check applies
 	// to both outcomes — an adopted group can be deleted and a foreign one recreated
@@ -260,6 +294,16 @@ func (r *GroupReconciler) reconcileExisting(ctx context.Context, logger logr.Log
 			return r.groupReplaced(ctx, logger, group, groupID)
 		}
 		group.Status.GroupID = groupID
+		if group.Status.Created && !marked {
+			// A group created before the marker existed, or whose marker was
+			// removed out of band. The marker records ownership, not declared
+			// state, so writing it is not stamped as a mutation.
+			err := kc.SetGroupAttribute(ctx, groupID, keycloak.OwnerUIDAttr, string(group.UID))
+			recordKeycloakAPI(opSetGroupAttribute, err)
+			if err != nil {
+				return r.fail(ctx, group, fmt.Errorf("marking Keycloak group %q as created by this resource: %w", group.Spec.Path, err))
+			}
+		}
 		reason, message := ReasonCreated, fmt.Sprintf("reconciled Keycloak group %q", group.Spec.Path)
 		if group.Status.Adopted {
 			reason = ReasonAdopted
@@ -1252,7 +1296,7 @@ func (r *GroupReconciler) removeFinalizer(ctx context.Context, group *keycloakv1
 func (r *GroupReconciler) updateStatus(ctx context.Context, group *keycloakv1alpha1.Group) error {
 	base := group.DeepCopy()
 	group.Status.ObservedGeneration = group.Generation
-	return ctrlshared.PatchStatus(ctx, r.Client, base, group, "Group")
+	return ctrlshared.PatchStatusFrom(ctx, r.APIReader, r.Client, base, group, "Group")
 }
 
 // SetupWithManager wires the reconciler into the manager.
