@@ -133,6 +133,12 @@ const (
 	// ReasonGroupNotReady marks a condition False because the referenced
 	// Group does not exist or has not reported Ready.
 	ReasonGroupNotReady = "GroupNotReady"
+	// ReasonClientNotReady marks a GroupMembership False because the Client of
+	// a service account member does not exist or is not Ready.
+	ReasonClientNotReady = "ClientNotReady"
+	// ReasonServiceAccountsDisabled marks a GroupMembership False because the
+	// Client of a service account member does not set serviceAccounts.
+	ReasonServiceAccountsDisabled = "ServiceAccountsDisabled"
 )
 
 // setCondition sets a single condition on the supplied condition slice using

@@ -33,6 +33,50 @@ type GroupMembershipMember struct {
 	Email string `json:"email"`
 }
 
+// ClientReference names a Client in the same namespace as the
+// referrer or, with a security.holos.run ReferenceGrant, in another one.
+type ClientReference struct {
+	// Name is the metadata.name of the Client resource.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+
+	// Namespace of the Client. When omitted the client is resolved in the
+	// referrer's namespace. When set to a different namespace, the reference
+	// must be authorized by a security.holos.run ReferenceGrant in the client's
+	// namespace.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	Namespace string `json:"namespace,omitempty"`
+}
+
+// ServiceAccountMember declares the service account user of one Client
+// as a member of the referenced group.
+type ServiceAccountMember struct {
+	// ClientRef names the Client whose service account user joins the group.
+	// The Client must be Ready, must set serviceAccounts, and must reference the
+	// same Instance as the membership.
+	ClientRef ClientReference `json:"clientRef"`
+}
+
+// ManagedServiceAccountMember records one remote group membership of a
+// Client's service account user that this CR owns.
+type ManagedServiceAccountMember struct {
+	// Client is the referenced Client as namespace/name, with the namespace
+	// defaulted to the membership's namespace.
+	//
+	// +kubebuilder:validation:MinLength=1
+	Client string `json:"client"`
+
+	// UserID is the immutable Keycloak UUID of the client's service account
+	// user.
+	//
+	// +kubebuilder:validation:MinLength=1
+	UserID string `json:"userID"`
+}
+
 // ManagedGroupMember records one remote group membership this CR owns.
 // The email ties the status entry back to spec.members, while userID lets the
 // reconciler safely prune only the exact Keycloak user it previously added.
@@ -77,6 +121,22 @@ type GroupMembershipSpec struct {
 	// +listType=map
 	// +listMapKey=email
 	Members []GroupMembershipMember `json:"members,omitempty"`
+
+	// ServiceAccountMembers is the desired set of Client service account users
+	// this CR should add to the referenced group, each named by a reference to
+	// its Client. The controller reads the user with Keycloak's
+	// service-account-user endpoint of the client. A member whose Client is
+	// missing, not Ready, or does not set serviceAccounts reports Ready=False,
+	// with reason ClientNotReady or ServiceAccountsDisabled, until it is; the
+	// other members are still reconciled. A Client in another namespace needs a
+	// security.holos.run ReferenceGrant in that namespace. An entry that names
+	// the same Client as an earlier one is ignored. Members are removed and
+	// finalized as members are.
+	//
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=64
+	ServiceAccountMembers []ServiceAccountMember `json:"serviceAccountMembers,omitempty"`
 
 	// DeletionPolicy controls how the controller handles the group memberships
 	// this resource manages when the resource is deleted. Delete removes the
@@ -126,6 +186,15 @@ type GroupMembershipStatus struct {
 	// +listType=map
 	// +listMapKey=email
 	ManagedMembers []ManagedGroupMember `json:"managedMembers,omitempty"`
+
+	// ManagedServiceAccountMembers records the service account memberships this
+	// CR has added and may later prune, keyed by the namespace/name of the
+	// Client. The list is controller-owned; users should not edit it.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=client
+	ManagedServiceAccountMembers []ManagedServiceAccountMember `json:"managedServiceAccountMembers,omitempty"`
 
 	// LastValidatedTime is the last time the controller successfully read
 	// Keycloak and confirmed or restored the declared membership state. It is not

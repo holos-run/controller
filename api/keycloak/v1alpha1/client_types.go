@@ -39,6 +39,41 @@ type ClientSecretReference struct {
 	Key string `json:"key"`
 }
 
+// UserAttributeClaim maps a Keycloak user attribute into a claim of the
+// client's access token through an oidc-usermodel-attribute-mapper.
+type UserAttributeClaim struct {
+	// Attribute is the user attribute key to read, such as
+	// temporal-permissions. Keycloak reads the user's own attribute and, when
+	// aggregate is set or the user has none, the attribute of the user's groups
+	// and their parent groups, so a group attribute set by a GroupAttribute
+	// reaches the token of every member of the group.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	Attribute string `json:"attribute"`
+
+	// Claim is the name of the access token claim the values are written to,
+	// such as permissions. It is the key of the list: one mapper per claim.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=200
+	Claim string `json:"claim"`
+
+	// Aggregate, when true, joins the values of the attribute from the user and
+	// from every group the user is a member of, Keycloak's aggregate.attrs.
+	// Default false: the user's own values are used, or else those of the first
+	// group that has the attribute.
+	//
+	// +optional
+	Aggregate bool `json:"aggregate,omitempty"`
+
+	// Multivalued, when true, writes the claim as a JSON array of strings even
+	// when there is one value. Default false: one value is written as a string.
+	//
+	// +optional
+	Multivalued bool `json:"multivalued,omitempty"`
+}
+
 // ClientSpec defines the desired state of a Client: one project
 // OIDC client named by its URL, its redirect/web-origin configuration, the
 // client roles it defines, the group→groups-claim mapping (via client roles),
@@ -51,6 +86,7 @@ type ClientSecretReference struct {
 // claim (repo precedent in holos/components/keycloak/realm-config/buildplan.cue).
 //
 // +kubebuilder:validation:XValidation:rule="self.type == 'confidential' ? has(self.secretRef) : !has(self.secretRef)",message="secretRef is required for a confidential client and forbidden for a public client"
+// +kubebuilder:validation:XValidation:rule="self.type == 'confidential' || !has(self.serviceAccounts) || !self.serviceAccounts",message="serviceAccounts requires a confidential client"
 type ClientSpec struct {
 	// ClientID is the Keycloak client ID, named by its URL (e.g.
 	// https://quay.holos.internal). It is immutable: it is the client's durable
@@ -173,6 +209,47 @@ type ClientSpec struct {
 	//
 	// +optional
 	OwnAudience bool `json:"ownAudience,omitempty"`
+
+	// ServiceAccounts sets the client's service account, Keycloak's
+	// serviceAccountsEnabled. True turns it on, so the client can get an access
+	// token for itself with the OAuth 2.0 client credentials grant; Keycloak
+	// gives the client a service account user, which a GroupMembership can add
+	// to a group through serviceAccountMembers. False turns it off, and Keycloak
+	// then deletes the service account user with its roles, group memberships
+	// and UUID; turning it on again makes a new user, so the grants do not come
+	// back. When omitted the reconciler leaves Keycloak's flag as it is. Only a
+	// confidential client may set it to true.
+	//
+	// +optional
+	ServiceAccounts *bool `json:"serviceAccounts,omitempty"`
+
+	// Audiences lists strings the reconciler adds to the access token's aud,
+	// such as temporal, each through an oidc-audience-mapper named
+	// holos:audience:<value> with included.custom.audience set to the value, in
+	// the access token and token introspection and not in the ID token. A
+	// value is added as written, whether or not a client of that clientId
+	// exists. The reconciler deletes a holos:audience: mapper whose value is not
+	// listed and leaves every other mapper alone. Default empty.
+	//
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=200
+	Audiences []string `json:"audiences,omitempty"`
+
+	// UserAttributeClaims lists user attributes the reconciler writes into
+	// claims of the access token, each through an
+	// oidc-usermodel-attribute-mapper named holos:claim:<claim>, in the access
+	// token and token introspection and not in the ID token or userinfo, with
+	// String values. The reconciler deletes a holos:claim: mapper whose claim is
+	// not listed and leaves every other mapper alone. Default empty.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=claim
+	// +kubebuilder:validation:MaxItems=16
+	UserAttributeClaims []UserAttributeClaim `json:"userAttributeClaims,omitempty"`
 
 	// SecretRef names where a confidential client's generated secret is delivered
 	// (a generate-once Secret in this resource's namespace). It is required for a

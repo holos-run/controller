@@ -42,6 +42,51 @@ group update replaces the whole attribute map and has no ETag, so the
 controller rechecks each `GroupAttribute` every five minutes and puts back a
 value another writer dropped.
 
+A confidential `Client` with `serviceAccounts: true` gets a Keycloak service
+account and may use the client credentials grant. `serviceAccounts: false`
+turns it off, and Keycloak then deletes the service account user with its
+roles and group memberships; when the field is omitted the controller leaves
+Keycloak's setting alone. `audiences` adds literal
+strings to its access token's `aud`, and `userAttributeClaims` writes a user
+attribute into a claim; with `aggregate: true` the values of the attribute on
+every group the user is in are joined, so `GroupAttribute` values reach the
+token. The controller names each of these protocol mappers
+`holos:audience:<value>` or `holos:claim:<claim>`, deletes one of those names
+the spec no longer lists, and leaves every other mapper alone. A
+`GroupMembership` adds a client's service account user to its group through
+`serviceAccountMembers`, which names the `Client`; it waits, `Ready=False`,
+until that `Client` is `Ready` with `serviceAccounts`.
+
+For example, a Temporal worker whose token carries `aud: temporal` and a
+`permissions` claim aggregated from the `temporal-permissions` attribute of
+its groups:
+
+```yaml
+apiVersion: keycloak.holos.run/v1alpha1
+kind: Client
+metadata:
+  name: worker
+spec:
+  clientId: worker
+  type: confidential
+  instanceRef: {name: keycloak}
+  secretRef: {name: worker-oidc, key: client-secret}
+  serviceAccounts: true
+  audiences: [temporal]
+  userAttributeClaims:
+    - {attribute: temporal-permissions, claim: permissions, aggregate: true, multivalued: true}
+---
+apiVersion: keycloak.holos.run/v1alpha1
+kind: GroupMembership
+metadata:
+  name: temporal-workers
+spec:
+  instanceRef: {name: keycloak}
+  groupRef: {name: temporal-workers}
+  serviceAccountMembers:
+    - clientRef: {name: worker}
+```
+
 The controller reads its Quay and Keycloak admin credentials from Secrets in
 its own namespace, `holos-controller-quay-creds` and
 `holos-controller-keycloak-creds` by default, which a resource may override with

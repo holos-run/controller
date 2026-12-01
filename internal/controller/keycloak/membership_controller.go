@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -42,6 +43,9 @@ type MembershipClient interface {
 	ListUserGroups(ctx context.Context, userID string) ([]keycloak.Group, error)
 	AddUserToGroup(ctx context.Context, userID, groupID string) error
 	RemoveUserFromGroupIfMember(ctx context.Context, userID, groupID string) error
+	// GetServiceAccountUser returns the service account user of the client
+	// with the given UUID.
+	GetServiceAccountUser(ctx context.Context, clientUUID string) (*keycloak.User, error)
 }
 
 type MembershipClientFactory func(cred *keycloakCredential, url, realm string, caBundle []byte) MembershipClient
@@ -120,7 +124,12 @@ func (r *MembershipReconciler) reconcileNormal(ctx context.Context, logger logr.
 	}
 	beforeGroupID := membership.Status.GroupID
 
-	changed, mutation, missing, err := r.reconcileMembers(ctx, kc, membership, beforeGroupID, remoteGroup.ID)
+	serviceAccounts, blocked, err := r.resolveServiceAccountMembers(ctx, kc, membership)
+	if err != nil {
+		return r.fail(ctx, membership, err, false)
+	}
+
+	changed, mutation, missing, err := r.reconcileMembers(ctx, kc, membership, serviceAccounts, beforeGroupID, remoteGroup.ID)
 	if err != nil {
 		if changed || mutation.Mutated {
 			membership.Status.GroupID = remoteGroup.ID
@@ -137,7 +146,17 @@ func (r *MembershipReconciler) reconcileNormal(ctx context.Context, logger logr.
 			r.stampMutation(membership, mutation.HealedDrift)
 		}
 		message := fmt.Sprintf("Keycloak users not found for member email(s): %s", strings.Join(missing, ", "))
-		return r.memberNotFound(ctx, membership, message, changed || mutation.Mutated || beforeGroupID != remoteGroup.ID)
+		return r.waitForMembers(ctx, membership, ReasonMemberNotFound, message, changed || mutation.Mutated || beforeGroupID != remoteGroup.ID)
+	}
+	if len(blocked) > 0 {
+		if mutation.Mutated {
+			r.stampMutation(membership, mutation.HealedDrift)
+		}
+		messages := make([]string, 0, len(blocked))
+		for _, b := range blocked {
+			messages = append(messages, b.message)
+		}
+		return r.waitForMembers(ctx, membership, blocked[0].reason, strings.Join(messages, "; "), changed || mutation.Mutated || beforeGroupID != remoteGroup.ID)
 	}
 
 	if mutation.Mutated {
@@ -156,17 +175,40 @@ type membershipMutation struct {
 	HealedDrift bool
 }
 
-func (r *MembershipReconciler) reconcileMembers(ctx context.Context, kc MembershipClient, membership *keycloakv1alpha1.GroupMembership, previousGroupID, groupID string) (changed bool, mutation membershipMutation, missing []string, retErr error) {
+// resolvedMember is one desired member whose Keycloak user is known: key is
+// the member's email, or the namespace/name of the Client of a service account
+// member, and label names the member in messages.
+type resolvedMember struct {
+	key    string
+	label  string
+	userID string
+}
+
+// blockedMember is a service account member whose Client cannot be used yet.
+type blockedMember struct {
+	key     string
+	reason  string
+	message string
+}
+
+// reconcileMembers converges the email members and the service account
+// members of the spec into the group, and prunes the managed members the spec
+// no longer lists. serviceAccounts holds the resolved service account members;
+// one the spec lists that is not among them is waited for and kept, not
+// pruned. missing lists the member emails with no Keycloak user.
+func (r *MembershipReconciler) reconcileMembers(ctx context.Context, kc MembershipClient, membership *keycloakv1alpha1.GroupMembership, serviceAccounts []resolvedMember, previousGroupID, groupID string) (changed bool, mutation membershipMutation, missing []string, retErr error) {
 	managed := managedMembersByEmail(membership.Status.ManagedMembers)
+	managedSA := managedServiceAccountsByClient(membership.Status.ManagedServiceAccountMembers)
 	defer func() {
 		membership.Status.ManagedMembers = serializeManagedMembers(managed)
+		membership.Status.ManagedServiceAccountMembers = serializeManagedServiceAccounts(managedSA)
 	}()
 
 	desired := map[string]bool{}
+	var resolved []resolvedMember
 	for _, member := range membership.Spec.Members {
 		desired[member.Email] = true
 	}
-
 	for _, member := range membership.Spec.Members {
 		user, err := kc.FindUserByEmail(ctx, member.Email)
 		recordKeycloakAPI(opFindUserByEmail, err)
@@ -177,67 +219,188 @@ func (r *MembershipReconciler) reconcileMembers(ctx context.Context, kc Membersh
 			missing = append(missing, member.Email)
 			continue
 		}
+		resolved = append(resolved, resolvedMember{key: member.Email, label: member.Email, userID: user.ID})
+	}
+	sort.Strings(missing)
 
-		groups, err := kc.ListUserGroups(ctx, user.ID)
+	changed, err := r.convergeMembers(ctx, kc, managed, desired, resolved, func(email string) bool {
+		return r.peerStillDesires(ctx, membership, func(peer *keycloakv1alpha1.GroupMembership) bool {
+			for _, member := range peer.Spec.Members {
+				if member.Email == email {
+					return true
+				}
+			}
+			return false
+		})
+	}, previousGroupID, groupID, &mutation)
+	if err != nil {
+		return changed, mutation, missing, err
+	}
+
+	desiredSA := map[string]bool{}
+	for _, member := range membership.Spec.ServiceAccountMembers {
+		desiredSA[serviceAccountKey(membership.Namespace, member.ClientRef)] = true
+	}
+	saChanged, err := r.convergeMembers(ctx, kc, managedSA, desiredSA, serviceAccounts, func(key string) bool {
+		return r.peerStillDesires(ctx, membership, func(peer *keycloakv1alpha1.GroupMembership) bool {
+			for _, member := range peer.Spec.ServiceAccountMembers {
+				if serviceAccountKey(peer.Namespace, member.ClientRef) != key {
+					continue
+				}
+				ns, name, _ := strings.Cut(key, "/")
+				return r.referenceAuthorized(ctx, peer.Namespace, "Client", ns, name)
+			}
+			return false
+		})
+	}, previousGroupID, groupID, &mutation)
+	return changed || saChanged, mutation, missing, err
+}
+
+// convergeMembers adds each resolved member's user to the group, records it in
+// managed, and removes from the group each managed member that desired no
+// longer holds, unless a peer membership still declares it or the group was
+// replaced. It reports whether managed changed.
+func (r *MembershipReconciler) convergeMembers(ctx context.Context, kc MembershipClient, managed map[string]string, desired map[string]bool, resolved []resolvedMember, peerDesires func(key string) bool, previousGroupID, groupID string, mutation *membershipMutation) (changed bool, err error) {
+	for _, member := range resolved {
+		groups, err := kc.ListUserGroups(ctx, member.userID)
 		recordKeycloakAPI(opListUserGroups, err)
 		if err != nil {
-			return changed, mutation, missing, fmt.Errorf("listing Keycloak groups for user %q: %w", member.Email, err)
+			return changed, fmt.Errorf("listing Keycloak groups for user %q: %w", member.label, err)
 		}
 		if !containsGroupID(groups, groupID) {
-			if managed[member.Email] == user.ID {
+			if managed[member.key] == member.userID {
 				mutation.HealedDrift = true
 			}
-			addErr := kc.AddUserToGroup(ctx, user.ID, groupID)
+			addErr := kc.AddUserToGroup(ctx, member.userID, groupID)
 			recordKeycloakAPI(opAddUserToGroup, addErr)
 			if addErr != nil {
-				return changed, mutation, missing, fmt.Errorf("adding Keycloak user %q to group %q: %w", member.Email, groupID, addErr)
+				return changed, fmt.Errorf("adding Keycloak user %q to group %q: %w", member.label, groupID, addErr)
 			}
 			mutation.Mutated = true
 		}
-		if managed[member.Email] != user.ID {
+		if managed[member.key] != member.userID {
 			changed = true
 		}
-		managed[member.Email] = user.ID
+		managed[member.key] = member.userID
 	}
 
-	for email, userID := range managed {
-		if desired[email] {
+	keys := make([]string, 0, len(managed))
+	for key := range managed {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		userID := managed[key]
+		if desired[key] {
 			continue
 		}
-		if r.peerStillDesires(ctx, membership, email) {
-			delete(managed, email)
+		if peerDesires(key) {
+			delete(managed, key)
 			changed = true
 			continue
 		}
 		if previousGroupID != "" && previousGroupID != groupID {
-			delete(managed, email)
+			delete(managed, key)
 			changed = true
 			continue
 		}
 		groups, err := kc.ListUserGroups(ctx, userID)
 		recordKeycloakAPI(opListUserGroups, ignoreNotFound(err))
 		if keycloak.IsNotFound(err) {
-			delete(managed, email)
+			delete(managed, key)
 			changed = true
 			continue
 		}
 		if err != nil {
-			return changed, mutation, missing, fmt.Errorf("listing Keycloak groups for managed user %q: %w", email, err)
+			return changed, fmt.Errorf("listing Keycloak groups for managed user %q: %w", key, err)
 		}
 		if containsGroupID(groups, groupID) {
 			rmErr := kc.RemoveUserFromGroupIfMember(ctx, userID, groupID)
 			recordKeycloakAPI(opRemoveUserFromGroup, rmErr)
 			if rmErr != nil {
-				return changed, mutation, missing, fmt.Errorf("removing Keycloak user %q from group %q: %w", email, groupID, rmErr)
+				return changed, fmt.Errorf("removing Keycloak user %q from group %q: %w", key, groupID, rmErr)
 			}
 			mutation.Mutated = true
 		}
-		delete(managed, email)
+		delete(managed, key)
 		changed = true
 	}
+	return changed, nil
+}
 
-	sort.Strings(missing)
-	return changed, mutation, missing, nil
+// resolveServiceAccountMembers resolves the service account user of the
+// Client of each spec.serviceAccountMembers entry. A member whose Client is in
+// another namespace without a ReferenceGrant, is missing, references another
+// Instance, does not set serviceAccounts, or is not Ready for its current
+// generation is returned in blocked instead, to be waited for. An error is a
+// failed read of Kubernetes or Keycloak.
+func (r *MembershipReconciler) resolveServiceAccountMembers(ctx context.Context, kc MembershipClient, membership *keycloakv1alpha1.GroupMembership) (resolved []resolvedMember, blocked []blockedMember, err error) {
+	seen := map[string]bool{}
+	for _, member := range membership.Spec.ServiceAccountMembers {
+		ref := member.ClientRef
+		ns := defaultedClientNamespace(membership.Namespace, ref)
+		key := ns + "/" + ref.Name
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if ns != membership.Namespace {
+			allowed, err := referencegrant.Allowed(ctx, r.Client,
+				referencegrant.FromRef{Group: keycloakv1alpha1.GroupVersion.Group, Kind: "GroupMembership", Namespace: membership.Namespace},
+				referencegrant.ToRef{Group: keycloakv1alpha1.GroupVersion.Group, Kind: "Client", Namespace: ns, Name: ref.Name},
+			)
+			if err != nil {
+				return nil, nil, fmt.Errorf("checking ReferenceGrant for Client %s: %w", key, err)
+			}
+			if !allowed {
+				blocked = append(blocked, blockedMember{key: key, reason: ReasonReferenceNotGranted,
+					message: fmt.Sprintf("cross-namespace reference to Client %s is not authorized by a security.holos.run ReferenceGrant", key)})
+				continue
+			}
+		}
+		kclient := &keycloakv1alpha1.Client{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, kclient); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return nil, nil, fmt.Errorf("resolving Client %s: %w", key, err)
+			}
+			blocked = append(blocked, blockedMember{key: key, reason: ReasonClientNotReady,
+				message: fmt.Sprintf("referenced Client %s does not exist", key)})
+			continue
+		}
+		if !sameInstanceRef(membership.Namespace, membership.Spec.InstanceRef, kclient.Namespace, kclient.Spec.InstanceRef) {
+			blocked = append(blocked, blockedMember{key: key, reason: ReasonInstanceMismatch,
+				message: fmt.Sprintf("referenced Client %s references another Instance than this membership", key)})
+			continue
+		}
+		if kclient.Spec.ServiceAccounts == nil || !*kclient.Spec.ServiceAccounts {
+			blocked = append(blocked, blockedMember{key: key, reason: ReasonServiceAccountsDisabled,
+				message: fmt.Sprintf("referenced Client %s does not set serviceAccounts", key)})
+			continue
+		}
+		if !clientReady(kclient) || kclient.Status.ClientUUID == "" {
+			blocked = append(blocked, blockedMember{key: key, reason: ReasonClientNotReady,
+				message: fmt.Sprintf("referenced Client %s is not Ready", key)})
+			continue
+		}
+		user, err := kc.GetServiceAccountUser(ctx, kclient.Status.ClientUUID)
+		if keycloak.IsBadRequest(err) || keycloak.IsNotFound(err) {
+			// Keycloak refuses the read when the client has no service account,
+			// such as one turned off out of band while the Client is still
+			// Ready, or when the client is gone. Wait for the Client to restore
+			// it; the member is kept, not pruned.
+			recordKeycloakAPI(opGetServiceAccountUser, nil)
+			blocked = append(blocked, blockedMember{key: key, reason: ReasonServiceAccountsDisabled,
+				message: fmt.Sprintf("Keycloak client %q of Client %s has no service account user: %v", kclient.Spec.ClientID, key, err)})
+			continue
+		}
+		recordKeycloakAPI(opGetServiceAccountUser, err)
+		if err != nil {
+			return nil, nil, fmt.Errorf("reading the service account user of Keycloak client %q (Client %s): %w", kclient.Spec.ClientID, key, err)
+		}
+		resolved = append(resolved, resolvedMember{key: key, label: "service account of Client " + key, userID: user.ID})
+	}
+	sort.Slice(blocked, func(i, j int) bool { return blocked[i].key < blocked[j].key })
+	return resolved, blocked, nil
 }
 
 func (r *MembershipReconciler) reconcileDelete(ctx context.Context, logger logr.Logger, membership *keycloakv1alpha1.GroupMembership) (ctrl.Result, error) {
@@ -250,7 +413,7 @@ func (r *MembershipReconciler) reconcileDelete(ctx context.Context, logger logr.
 		logger.Info("orphaned GroupMembership", "namespace", membership.Namespace, "name", membership.Name)
 		return r.removeFinalizer(ctx, membership)
 	}
-	if len(membership.Status.ManagedMembers) == 0 || membership.Status.GroupID == "" {
+	if (len(membership.Status.ManagedMembers) == 0 && len(membership.Status.ManagedServiceAccountMembers) == 0) || membership.Status.GroupID == "" {
 		return r.removeFinalizer(ctx, membership)
 	}
 
@@ -268,25 +431,53 @@ func (r *MembershipReconciler) reconcileDelete(ctx context.Context, logger logr.
 	}
 
 	kc := r.NewClient(cred, instance.Spec.URL, instance.Spec.Realm, instance.Spec.CABundle)
+	type finalized struct{ key, userID string }
+	var members []finalized
 	for _, member := range membership.Status.ManagedMembers {
-		if r.peerStillDesires(ctx, membership, member.Email) {
+		email := member.Email
+		if r.peerStillDesires(ctx, membership, func(peer *keycloakv1alpha1.GroupMembership) bool {
+			for _, m := range peer.Spec.Members {
+				if m.Email == email {
+					return true
+				}
+			}
+			return false
+		}) {
 			continue
 		}
-		groups, err := kc.ListUserGroups(ctx, member.UserID)
+		members = append(members, finalized{key: member.Email, userID: member.UserID})
+	}
+	for _, member := range membership.Status.ManagedServiceAccountMembers {
+		key := member.Client
+		if r.peerStillDesires(ctx, membership, func(peer *keycloakv1alpha1.GroupMembership) bool {
+			for _, m := range peer.Spec.ServiceAccountMembers {
+				if serviceAccountKey(peer.Namespace, m.ClientRef) == key {
+					ns, name, _ := strings.Cut(key, "/")
+					return r.referenceAuthorized(ctx, peer.Namespace, "Client", ns, name)
+				}
+			}
+			return false
+		}) {
+			continue
+		}
+		members = append(members, finalized{key: "service account of Client " + member.Client, userID: member.UserID})
+	}
+	for _, member := range members {
+		groups, err := kc.ListUserGroups(ctx, member.userID)
 		recordKeycloakAPI(opListUserGroups, ignoreNotFound(err))
 		if keycloak.IsNotFound(err) {
 			continue
 		}
 		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("listing Keycloak groups for managed user %q during finalization: %w", member.Email, err)
+			return ctrl.Result{}, fmt.Errorf("listing Keycloak groups for managed user %q during finalization: %w", member.key, err)
 		}
 		if !containsGroupID(groups, membership.Status.GroupID) {
 			continue
 		}
-		rmErr := kc.RemoveUserFromGroupIfMember(ctx, member.UserID, membership.Status.GroupID)
+		rmErr := kc.RemoveUserFromGroupIfMember(ctx, member.userID, membership.Status.GroupID)
 		recordKeycloakAPI(opRemoveUserFromGroup, rmErr)
 		if rmErr != nil {
-			return ctrl.Result{}, fmt.Errorf("removing Keycloak user %q from group %q during finalization: %w", member.Email, membership.Status.GroupID, rmErr)
+			return ctrl.Result{}, fmt.Errorf("removing Keycloak user %q from group %q during finalization: %w", member.key, membership.Status.GroupID, rmErr)
 		}
 	}
 
@@ -417,6 +608,46 @@ func serializeManagedMembers(managed map[string]string) []keycloakv1alpha1.Manag
 	return out
 }
 
+func managedServiceAccountsByClient(entries []keycloakv1alpha1.ManagedServiceAccountMember) map[string]string {
+	out := map[string]string{}
+	for _, e := range entries {
+		if e.Client == "" || e.UserID == "" {
+			continue
+		}
+		out[e.Client] = e.UserID
+	}
+	return out
+}
+
+func serializeManagedServiceAccounts(managed map[string]string) []keycloakv1alpha1.ManagedServiceAccountMember {
+	if len(managed) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(managed))
+	for key := range managed {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make([]keycloakv1alpha1.ManagedServiceAccountMember, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, keycloakv1alpha1.ManagedServiceAccountMember{Client: key, UserID: managed[key]})
+	}
+	return out
+}
+
+// serviceAccountKey is the namespace/name of the Client a service account
+// member references, the namespace defaulted to the membership's.
+func serviceAccountKey(namespace string, ref keycloakv1alpha1.ClientReference) string {
+	return defaultedClientNamespace(namespace, ref) + "/" + ref.Name
+}
+
+func defaultedClientNamespace(namespace string, ref keycloakv1alpha1.ClientReference) string {
+	if ref.Namespace != "" {
+		return ref.Namespace
+	}
+	return namespace
+}
+
 func containsGroupID(groups []keycloak.Group, groupID string) bool {
 	for _, g := range groups {
 		if g.ID == groupID {
@@ -426,7 +657,10 @@ func containsGroupID(groups []keycloak.Group, groupID string) bool {
 	return false
 }
 
-func (r *MembershipReconciler) peerStillDesires(ctx context.Context, membership *keycloakv1alpha1.GroupMembership, email string) bool {
+// peerStillDesires reports whether another live, authorized GroupMembership of
+// the same group declares the member desires matches. A failed list is taken
+// as yes, so a member is never pruned on a read failure.
+func (r *MembershipReconciler) peerStillDesires(ctx context.Context, membership *keycloakv1alpha1.GroupMembership, desires func(peer *keycloakv1alpha1.GroupMembership) bool) bool {
 	var list keycloakv1alpha1.GroupMembershipList
 	if err := r.List(ctx, &list); err != nil {
 		log.FromContext(ctx).Error(err, "listing peer GroupMemberships before prune")
@@ -446,10 +680,8 @@ func (r *MembershipReconciler) peerStillDesires(ctx context.Context, membership 
 		if !r.membershipReferencesAuthorized(ctx, peer) {
 			continue
 		}
-		for _, member := range peer.Spec.Members {
-			if member.Email == email {
-				return true
-			}
+		if desires(peer) {
+			return true
 		}
 	}
 	return false
@@ -551,11 +783,16 @@ func (r *MembershipReconciler) reject(ctx context.Context, membership *keycloakv
 	return ctrl.Result{}, nil
 }
 
-func (r *MembershipReconciler) memberNotFound(ctx context.Context, membership *keycloakv1alpha1.GroupMembership, message string, extraChanged bool) (ctrl.Result, error) {
-	changed := markNotReady(&membership.Status.Conditions, ReasonMemberNotFound, message, membership.Generation)
-	changed = changed || extraChanged || membership.Status.ObservedGeneration != membership.Generation
+// waitForMembers records Ready=False with reason for members that cannot be
+// reconciled yet, after the others were, and requeues on the dependency
+// backoff.
+func (r *MembershipReconciler) waitForMembers(ctx context.Context, membership *keycloakv1alpha1.GroupMembership, reason, message string, extraChanged bool) (ctrl.Result, error) {
+	conditionChanged := markNotReady(&membership.Status.Conditions, reason, message, membership.Generation)
+	changed := conditionChanged || extraChanged || membership.Status.ObservedGeneration != membership.Generation
 	if changed {
-		r.Recorder.Event(membership, corev1.EventTypeWarning, ReasonMemberNotFound, message)
+		if conditionChanged {
+			r.Recorder.Event(membership, corev1.EventTypeWarning, reason, message)
+		}
 		if err := r.updateStatus(ctx, membership); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -618,6 +855,11 @@ func (r *MembershipReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&keycloakv1alpha1.GroupMembership{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&keycloakv1alpha1.Instance{}, handler.EnqueueRequestsFromMapFunc(r.membershipsForInstance)).
 		Watches(&keycloakv1alpha1.Group{}, handler.EnqueueRequestsFromMapFunc(r.membershipsForGroup)).
+		// A service account member waits for its Client to be Ready with
+		// serviceAccounts, so a Client change re-enqueues the memberships that
+		// reference it.
+		Watches(&keycloakv1alpha1.Client{}, handler.EnqueueRequestsFromMapFunc(r.membershipsForClient),
+			builder.WithPredicates(clientMembershipRelevantChange())).
 		Complete(r)
 }
 
@@ -667,4 +909,52 @@ func (r *MembershipReconciler) membershipsForGroup(ctx context.Context, obj clie
 		}
 	}
 	return requests
+}
+
+func (r *MembershipReconciler) membershipsForClient(ctx context.Context, obj client.Object) []ctrlreconcile.Request {
+	kclient, ok := obj.(*keycloakv1alpha1.Client)
+	if !ok {
+		return nil
+	}
+	var memberships keycloakv1alpha1.GroupMembershipList
+	if err := r.List(ctx, &memberships); err != nil {
+		log.FromContext(ctx).Error(err, "listing GroupMemberships to map a Client change")
+		return nil
+	}
+	want := kclient.Namespace + "/" + kclient.Name
+	var requests []ctrlreconcile.Request
+	for i := range memberships.Items {
+		m := &memberships.Items[i]
+		for _, member := range m.Spec.ServiceAccountMembers {
+			if serviceAccountKey(m.Namespace, member.ClientRef) == want {
+				requests = append(requests, ctrlreconcile.Request{NamespacedName: types.NamespacedName{Namespace: m.Namespace, Name: m.Name}})
+				break
+			}
+		}
+	}
+	return requests
+}
+
+// clientMembershipRelevantChange passes a Client event only when it can change
+// what a service account member resolves to: a create or delete, a new
+// generation, a flip of its Ready condition status, or a new clientUUID. The
+// Client's frequent lastValidatedTime writes are filtered out.
+func clientMembershipRelevantChange() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldClient, ok1 := e.ObjectOld.(*keycloakv1alpha1.Client)
+			newClient, ok2 := e.ObjectNew.(*keycloakv1alpha1.Client)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return clientMembershipRelevant(oldClient, newClient)
+		},
+	}
+}
+
+func clientMembershipRelevant(oldClient, newClient *keycloakv1alpha1.Client) bool {
+	if oldClient.Generation != newClient.Generation || oldClient.Status.ClientUUID != newClient.Status.ClientUUID {
+		return true
+	}
+	return clientReady(oldClient) != clientReady(newClient)
 }
