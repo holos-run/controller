@@ -302,6 +302,7 @@ func main() {
 		cfg := substrate.Config{Address: substrateAddress, CAFile: substrateCAFile}
 		if err := (&substratecontroller.AtespaceReconciler{
 			Client:    mgr.GetClient(),
+			APIReader: mgr.GetAPIReader(),
 			Namespace: atespaceNamespace,
 			Tokens:    tokens,
 			Connect: func(context.Context) (substratecontroller.Control, error) {

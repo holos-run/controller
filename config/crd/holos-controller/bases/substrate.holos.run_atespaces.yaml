@@ -46,12 +46,13 @@ spec:
           may write an Atespace in that namespace may create, take over and delete
           any atespace.
 
-          An atespace that already exists is adopted, not refused, so a resource
-          takes over an atespace another tool made, with its actors and templates.
-          That is why the kind has no spec.adopt and takes the atespace's name from
-          metadata.name rather than from the spec: the one namespace it is served in
-          is the platform's, which no tenant writes, so the name there is already the
-          claim on the atespace, and an existing atespace is the case to adopt.
+          An atespace that already exists and that this resource did not create is
+          a Conflict unless spec.adopt is set, so a resource of the same name as an
+          atespace another tool made, such as one an instance of a
+          ResourceGraphDefinition writes, cannot take it over or delete it. Substrate
+          keeps no field an owner marker could go in, so the record of ownership is
+          status.uid and status.created alone, and the controller reads the resource
+          from the API server, not its cache, before it decides.
         properties:
           apiVersion:
             description: |-
@@ -73,11 +74,23 @@ spec:
           spec:
             description: Spec is the desired state of the atespace.
             properties:
+              adopt:
+                description: |-
+                  Adopt opts in to taking over an atespace of this resource's name that
+                  already exists in Substrate and that this resource has not recorded as
+                  its own, with its actors, templates and access policy. It defaults to
+                  false: without it, such an atespace is a Conflict, Ready is False, and
+                  the controller neither changes it nor, when this resource is deleted,
+                  deletes it. An atespace this resource created, or one it already
+                  recorded as adopted (status.uid), stays its own whatever this field says.
+                type: boolean
               deletionPolicy:
                 description: |-
                   DeletionPolicy controls what happens to the atespace in Substrate when
                   this resource is deleted. Delete deletes the atespace's actor templates,
-                  actors and tags, and then the atespace, whoever made them. Orphan leaves
+                  actors and tags, and then the atespace, whoever made them, but only the
+                  atespace this resource created or adopted (status.uid): one it never
+                  recorded is left. Orphan leaves
                   the atespace and everything in it, and removes only the finalizer, so
                   another resource of the same name can adopt it later. When omitted, the
                   behavior follows how the controller came to own the atespace: one this
