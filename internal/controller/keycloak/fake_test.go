@@ -169,6 +169,11 @@ type fakeClient struct {
 	// overwrites it whenever a non-nil Description is sent, so a test asserts both
 	// the create value and drift correction on update.
 	clientDescriptions map[string]string
+	// serviceAccountUsers maps a clientUUID to the user ID of its service
+	// account user, which GetServiceAccountUser returns; a client without one
+	// is refused with 400, as Keycloak refuses a client without a service
+	// account.
+	serviceAccountUsers map[string]string
 
 	// createClientErr / updateClientErr, when non-nil, are returned by
 	// CreateClient / UpdateClientFields to simulate a Keycloak failure.
@@ -200,6 +205,7 @@ func newFakeClient(existingGroups ...string) *fakeClient {
 		createdClientAttrs:   map[string]map[string]string{},
 		lastUpdateFields:     map[string]keycloak.ClientFields{},
 		clientDescriptions:   map[string]string{},
+		serviceAccountUsers:  map[string]string{},
 
 		fgapPermissionTargets: map[string][]string{},
 		fgapPolicyObjects:     map[string]keycloak.GroupPolicy{},
@@ -1025,6 +1031,10 @@ func (f *fakeClient) UpdateClientFields(ctx context.Context, clientUUID string, 
 			v := *fields.FullScopeAllowed
 			current.FullScopeAllowed = &v
 		}
+		if fields.ServiceAccountsEnabled != nil {
+			v := *fields.ServiceAccountsEnabled
+			current.ServiceAccountsEnabled = &v
+		}
 		// Model the real update: the fields are applied to the fetched
 		// representation (ClientFields.Apply), and Keycloak then sets each
 		// attribute the PUT carries, removes one sent empty, and keeps every
@@ -1111,11 +1121,95 @@ func (f *fakeClient) EnsureProtocolMapper(ctx context.Context, clientUUID string
 	defer f.mu.Unlock()
 	f.record("EnsureProtocolMapper:" + clientUUID + "/" + desired.Name)
 	key := clientUUID + "/" + desired.Name
-	if cur, ok := f.protocolMappers[key]; ok && cur.ProtocolMapper == desired.ProtocolMapper && maps.Equal(cur.Config, desired.Config) {
+	if desired.Protocol == "" {
+		desired.Protocol = "openid-connect"
+	}
+	// Model Keycloak: an empty config value is not stored, so the desired
+	// config compares, and is stored, without its empty values, and any other
+	// stored key is drift.
+	want := storedMapperConfig(desired.Config)
+	if cur, ok := f.protocolMappers[key]; ok && cur.Protocol == desired.Protocol && cur.ProtocolMapper == desired.ProtocolMapper && maps.Equal(storedMapperConfig(cur.Config), want) {
 		return false, nil
 	}
+	desired.ID = desired.Name
+	desired.Config = want
 	f.protocolMappers[key] = desired
 	return true, nil
+}
+
+// storedMapperConfig is config as Keycloak stores it: without empty values.
+func storedMapperConfig(config map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range config {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func (f *fakeClient) ListProtocolMappers(ctx context.Context, clientUUID string) ([]keycloak.ProtocolMapper, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("ListProtocolMappers:" + clientUUID)
+	var out []keycloak.ProtocolMapper
+	for key, m := range f.protocolMappers {
+		if !strings.HasPrefix(key, clientUUID+"/") {
+			continue
+		}
+		cp := m
+		if cp.ID == "" {
+			cp.ID = cp.Name
+		}
+		cp.Config = maps.Clone(m.Config)
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+func (f *fakeClient) DeleteProtocolMapper(ctx context.Context, clientUUID, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("DeleteProtocolMapper:" + clientUUID + "/" + id)
+	for key, m := range f.protocolMappers {
+		if strings.HasPrefix(key, clientUUID+"/") && (m.ID == id || (m.ID == "" && m.Name == id)) {
+			delete(f.protocolMappers, key)
+			return nil
+		}
+	}
+	return nil
+}
+
+// setProtocolMapperDirect stores a protocol mapper on clientUUID as is,
+// modeling a mapper added or edited out of band.
+func (f *fakeClient) setProtocolMapperDirect(clientUUID string, m keycloak.ProtocolMapper) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m.ID == "" {
+		m.ID = m.Name
+	}
+	f.protocolMappers[clientUUID+"/"+m.Name] = m
+}
+
+func (f *fakeClient) GetServiceAccountUser(ctx context.Context, clientUUID string) (*keycloak.User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("GetServiceAccountUser:" + clientUUID)
+	id, ok := f.serviceAccountUsers[clientUUID]
+	if !ok {
+		return nil, &keycloak.APIError{StatusCode: http.StatusBadRequest, Method: http.MethodGet, Path: "/clients/" + clientUUID + "/service-account-user", Message: "Service account not enabled for the client"}
+	}
+	return &keycloak.User{ID: id, Username: "service-account-" + clientUUID, Enabled: true}, nil
+}
+
+// seedServiceAccountUser gives clientUUID a service account user and returns
+// its ID.
+func (f *fakeClient) seedServiceAccountUser(clientUUID string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := "sa-" + clientUUID
+	f.serviceAccountUsers[clientUUID] = id
+	return id
 }
 
 func (f *fakeClient) DeleteProtocolMapperByName(ctx context.Context, clientUUID, name string) (bool, error) {

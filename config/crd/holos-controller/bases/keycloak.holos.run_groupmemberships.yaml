@@ -147,6 +147,51 @@ spec:
                 x-kubernetes-list-map-keys:
                 - email
                 x-kubernetes-list-type: map
+              serviceAccountMembers:
+                description: |-
+                  ServiceAccountMembers is the desired set of Client service account users
+                  this CR should add to the referenced group, each named by a reference to
+                  its Client. The controller reads the user with Keycloak's
+                  service-account-user endpoint of the client. A member whose Client is
+                  missing, not Ready, or does not set serviceAccounts reports Ready=False,
+                  with reason ClientNotReady or ServiceAccountsDisabled, until it is; the
+                  other members are still reconciled. A Client in another namespace needs a
+                  security.holos.run ReferenceGrant in that namespace. An entry that names
+                  the same Client as an earlier one is ignored. Members are removed and
+                  finalized as members are.
+                items:
+                  description: |-
+                    ServiceAccountMember declares the service account user of one Client
+                    as a member of the referenced group.
+                  properties:
+                    clientRef:
+                      description: |-
+                        ClientRef names the Client whose service account user joins the group.
+                        The Client must be Ready, must set serviceAccounts, and must reference the
+                        same Instance as the membership.
+                      properties:
+                        name:
+                          description: Name is the metadata.name of the Client resource.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        namespace:
+                          description: |-
+                            Namespace of the Client. When omitted the client is resolved in the
+                            referrer's namespace. When set to a different namespace, the reference
+                            must be authorized by a security.holos.run ReferenceGrant in the client's
+                            namespace.
+                          maxLength: 63
+                          type: string
+                      required:
+                      - name
+                      type: object
+                  required:
+                  - clientRef
+                  type: object
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: atomic
             required:
             - groupRef
             - instanceRef
@@ -283,6 +328,36 @@ spec:
                 type: array
                 x-kubernetes-list-map-keys:
                 - email
+                x-kubernetes-list-type: map
+              managedServiceAccountMembers:
+                description: |-
+                  ManagedServiceAccountMembers records the service account memberships this
+                  CR has added and may later prune, keyed by the namespace/name of the
+                  Client. The list is controller-owned; users should not edit it.
+                items:
+                  description: |-
+                    ManagedServiceAccountMember records one remote group membership of a
+                    Client's service account user that this CR owns.
+                  properties:
+                    client:
+                      description: |-
+                        Client is the referenced Client as namespace/name, with the namespace
+                        defaulted to the membership's namespace.
+                      minLength: 1
+                      type: string
+                    userID:
+                      description: |-
+                        UserID is the immutable Keycloak UUID of the client's service account
+                        user.
+                      minLength: 1
+                      type: string
+                  required:
+                  - client
+                  - userID
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - client
                 x-kubernetes-list-type: map
               observedGeneration:
                 description: |-

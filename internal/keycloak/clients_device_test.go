@@ -174,3 +174,96 @@ func TestDeleteProtocolMapperByName(t *testing.T) {
 		t.Fatalf("second DeleteProtocolMapperByName = (%v, %v), want (false, nil)", got, err)
 	}
 }
+
+func TestUpdateClientFieldsSetsServiceAccounts(t *testing.T) {
+	var putBody map[string]any
+	m := &muxHandler{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){
+		"GET " + clientsBase + "/uuid-1": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"uuid-1","clientId":"worker","serviceAccountsEnabled":false}`)
+		},
+		"PUT " + clientsBase + "/uuid-1": func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			putBody = decodeJSONObject(t, body)
+			w.WriteHeader(http.StatusNoContent)
+		},
+	}}
+	c, _ := newTestClient(t, m)
+	on := true
+	if err := c.UpdateClientFields(context.Background(), "uuid-1", ClientFields{ServiceAccountsEnabled: &on}); err != nil {
+		t.Fatalf("UpdateClientFields: %v", err)
+	}
+	if putBody["serviceAccountsEnabled"] != true {
+		t.Errorf("serviceAccountsEnabled = %v, want true", putBody["serviceAccountsEnabled"])
+	}
+}
+
+func TestDeleteProtocolMapperToleratesNotFound(t *testing.T) {
+	m := &muxHandler{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){
+		"DELETE " + clientsBase + "/uuid-1/protocol-mappers/models/m1": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		},
+		"DELETE " + clientsBase + "/uuid-1/protocol-mappers/models/gone": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		},
+	}}
+	c, _ := newTestClient(t, m)
+	if err := c.DeleteProtocolMapper(context.Background(), "uuid-1", "m1"); err != nil {
+		t.Errorf("DeleteProtocolMapper(m1): %v", err)
+	}
+	if err := c.DeleteProtocolMapper(context.Background(), "uuid-1", "gone"); err != nil {
+		t.Errorf("DeleteProtocolMapper(gone): %v, want nil", err)
+	}
+}
+
+func TestGetServiceAccountUser(t *testing.T) {
+	m := &muxHandler{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){
+		"GET " + clientsBase + "/uuid-1/service-account-user": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"user-9","username":"service-account-worker","enabled":true}`)
+		},
+	}}
+	c, _ := newTestClient(t, m)
+	u, err := c.GetServiceAccountUser(context.Background(), "uuid-1")
+	if err != nil || u.ID != "user-9" {
+		t.Fatalf("GetServiceAccountUser = (%+v, %v), want user-9", u, err)
+	}
+}
+
+func TestUserAttributeMapperConfig(t *testing.T) {
+	cfg := UserAttributeMapperConfig("temporal-permissions", "permissions", true, true)
+	want := map[string]string{
+		"user.attribute": "temporal-permissions", "claim.name": "permissions", "aggregate.attrs": "true",
+		"multivalued": "true", "jsonType.label": "String", "access.token.claim": "true", "id.token.claim": "false",
+	}
+	for k, v := range want {
+		if cfg[k] != v {
+			t.Errorf("%s = %q, want %q", k, cfg[k], v)
+		}
+	}
+	if aud := CustomAudienceMapperConfig("temporal"); aud["included.custom.audience"] != "temporal" || aud["included.client.audience"] != "" {
+		t.Errorf("CustomAudienceMapperConfig = %v", aud)
+	}
+}
+
+func TestMapperMatchesDesired(t *testing.T) {
+	desired := map[string]string{"a": "1", "empty": ""}
+	cases := map[string]struct {
+		existing ProtocolMapper
+		want     bool
+	}{
+		"exact, empty value dropped": {ProtocolMapper{Protocol: "openid-connect", ProtocolMapper: "t", Config: map[string]string{"a": "1"}}, true},
+		"empty value stored":         {ProtocolMapper{Protocol: "openid-connect", ProtocolMapper: "t", Config: map[string]string{"a": "1", "empty": ""}}, true},
+		"keycloak default added":     {ProtocolMapper{Protocol: "openid-connect", ProtocolMapper: "t", Config: map[string]string{"a": "1", "lightweight.claim": "false"}}, true},
+		"extra key":                  {ProtocolMapper{Protocol: "openid-connect", ProtocolMapper: "t", Config: map[string]string{"a": "1", "b": "2"}}, false},
+		"empty desired value set":    {ProtocolMapper{Protocol: "openid-connect", ProtocolMapper: "t", Config: map[string]string{"a": "1", "empty": "x"}}, false},
+		"other protocol":             {ProtocolMapper{Protocol: "saml", ProtocolMapper: "t", Config: map[string]string{"a": "1"}}, false},
+		"other type":                 {ProtocolMapper{Protocol: "openid-connect", ProtocolMapper: "u", Config: map[string]string{"a": "1"}}, false},
+		"changed value":              {ProtocolMapper{Protocol: "openid-connect", ProtocolMapper: "t", Config: map[string]string{"a": "2"}}, false},
+	}
+	for name, tc := range cases {
+		if got := mapperMatchesDesired(tc.existing, "", "t", desired); got != tc.want {
+			t.Errorf("%s: mapperMatchesDesired = %v, want %v", name, got, tc.want)
+		}
+	}
+}

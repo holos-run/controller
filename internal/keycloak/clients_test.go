@@ -169,7 +169,7 @@ func TestEnsureClientRoleMapperNoOpsWhenAlreadyConverged(t *testing.T) {
 	// An existing mapper that already matches the desired type and programmed
 	// config is left untouched: no POST and no PUT.
 	postHit, putHit := false, false
-	converged := `[{"id":"m1","name":"project-roles","protocolMapper":"oidc-usermodel-client-role-mapper","config":{"usermodel.clientRoleMapping.clientId":"https://app","claim.name":"groups","jsonType.label":"String","multivalued":"true","id.token.claim":"true","access.token.claim":"true","userinfo.token.claim":"true"}}]`
+	converged := `[{"id":"m1","name":"project-roles","protocol":"openid-connect","protocolMapper":"oidc-usermodel-client-role-mapper","config":{"usermodel.clientRoleMapping.clientId":"https://app","claim.name":"groups","jsonType.label":"String","multivalued":"true","id.token.claim":"true","access.token.claim":"true","userinfo.token.claim":"true"}}]`
 	m := &muxHandler{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){
 		"GET " + clientsBase + "/uuid-1/protocol-mappers/models": func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
@@ -260,7 +260,7 @@ func TestEnsureClientRoleMapperToleratesConflict(t *testing.T) {
 	// The create races a concurrent creator and 409s; the re-read then finds the
 	// now-present (and converged) mapper, so the call succeeds without a PUT.
 	getCalls := 0
-	converged := `[{"id":"m1","name":"project-roles","protocolMapper":"oidc-usermodel-client-role-mapper","config":{"usermodel.clientRoleMapping.clientId":"https://app","claim.name":"groups","jsonType.label":"String","multivalued":"true","id.token.claim":"true","access.token.claim":"true","userinfo.token.claim":"true"}}]`
+	converged := `[{"id":"m1","name":"project-roles","protocol":"openid-connect","protocolMapper":"oidc-usermodel-client-role-mapper","config":{"usermodel.clientRoleMapping.clientId":"https://app","claim.name":"groups","jsonType.label":"String","multivalued":"true","id.token.claim":"true","access.token.claim":"true","userinfo.token.claim":"true"}}]`
 	m := &muxHandler{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){
 		"GET " + clientsBase + "/uuid-1/protocol-mappers/models": func(w http.ResponseWriter, _ *http.Request) {
 			getCalls++

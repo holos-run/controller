@@ -87,6 +87,10 @@ const (
 	opEnsureAudienceMapper   = "ensure_audience_mapper"
 	opDeleteAudienceMapper   = "delete_audience_mapper"
 	opSetClientOwnerMarker   = "set_client_owner_marker"
+	opEnsureOwnedMapper      = "ensure_owned_mapper"
+	opListProtocolMappers    = "list_protocol_mappers"
+	opDeleteOwnedMapper      = "delete_owned_mapper"
+	opGetServiceAccountUser  = "get_service_account_user"
 )
 
 var (

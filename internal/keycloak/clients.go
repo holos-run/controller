@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strconv"
 )
 
 // RawClient is a Keycloak ClientRepresentation kept as an opaque field map so a
@@ -40,6 +41,9 @@ type ClientFields struct {
 	// FullScopeAllowed, when non-nil, sets whether every role a user holds is
 	// in the client's scope.
 	FullScopeAllowed *bool
+	// ServiceAccountsEnabled, when non-nil, sets whether the client has a
+	// service account and may use the client credentials grant.
+	ServiceAccountsEnabled *bool
 	// Attributes, when non-nil, MERGES the given attribute keys onto the client's
 	// existing attributes map (rather than replacing it), so a managed attribute
 	// such as the PKCE code-challenge method is set without clobbering unmanaged
@@ -87,6 +91,9 @@ func (f ClientFields) Apply(raw RawClient) {
 	}
 	if f.FullScopeAllowed != nil {
 		raw["fullScopeAllowed"] = *f.FullScopeAllowed
+	}
+	if f.ServiceAccountsEnabled != nil {
+		raw["serviceAccountsEnabled"] = *f.ServiceAccountsEnabled
 	}
 	if f.Attributes != nil || len(f.RemoveAttributes) > 0 {
 		attrs, _ := raw["attributes"].(map[string]any)
@@ -147,6 +154,9 @@ type OIDCClient struct {
 	// FullScopeAllowed is whether every role a user holds is in the client's
 	// scope. A pointer for the same reason as StandardFlowEnabled.
 	FullScopeAllowed *bool `json:"fullScopeAllowed,omitempty"`
+	// ServiceAccountsEnabled is whether the client has a service account. A
+	// pointer so a create that leaves it unset gets Keycloak's default (off).
+	ServiceAccountsEnabled *bool `json:"serviceAccountsEnabled,omitempty"`
 	// Attributes carries the client's attribute map (e.g. the PKCE
 	// pkce.code.challenge.method). Set on create to program managed attributes;
 	// omitempty so an unset map is not sent.
@@ -359,18 +369,42 @@ func clientRoleMapperConfig(clientID, claimName string) map[string]string {
 	}
 }
 
-// mapperMatchesDesired reports whether an existing mapper already has the desired
-// type and every desired config key/value, so a converged mapper is left
-// untouched. Extra config keys Keycloak adds on its own are ignored; only the
-// keys the platform programs must match.
-func mapperMatchesDesired(existing ProtocolMapper, desiredType string, desiredConfig map[string]string) bool {
-	if existing.ProtocolMapper != desiredType {
+// keycloakDefaultMapperConfig lists config values Keycloak may store on a
+// mapper on its own, set to its default. Such a key the desired config leaves
+// out is not drift.
+var keycloakDefaultMapperConfig = map[string]string{
+	"lightweight.claim": "false",
+}
+
+// mapperMatchesDesired reports whether an existing mapper is exactly the
+// desired one, so a converged mapper is left untouched: the same protocol,
+// type and config. Keycloak does not store a config value that is empty, so a
+// desired "" matches an absent key and an existing "" matches an absent one.
+// Any other config key the desired config leaves out is drift, except a
+// Keycloak default in keycloakDefaultMapperConfig.
+func mapperMatchesDesired(existing ProtocolMapper, desiredProtocol, desiredType string, desiredConfig map[string]string) bool {
+	if desiredProtocol == "" {
+		desiredProtocol = "openid-connect"
+	}
+	if existing.ProtocolMapper != desiredType || existing.Protocol != desiredProtocol {
 		return false
 	}
 	for k, v := range desiredConfig {
 		if existing.Config[k] != v {
 			return false
 		}
+	}
+	for k, v := range existing.Config {
+		if v == "" {
+			continue
+		}
+		if _, ok := desiredConfig[k]; ok {
+			continue
+		}
+		if def, ok := keycloakDefaultMapperConfig[k]; ok && def == v {
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -398,7 +432,7 @@ func (c *Client) EnsureClientRoleMapper(ctx context.Context, clientUUID, name, c
 		}
 		// A same-named mapper exists: leave it alone only when it already matches
 		// the desired type and config; otherwise PUT the corrected definition.
-		if mapperMatchesDesired(m, ProtocolMapperClientRole, desiredConfig) {
+		if mapperMatchesDesired(m, "openid-connect", ProtocolMapperClientRole, desiredConfig) {
 			return nil
 		}
 		corrected := ProtocolMapper{
@@ -430,7 +464,7 @@ func (c *Client) EnsureClientRoleMapper(ctx context.Context, clientUUID, name, c
 		if m.Name != name {
 			continue
 		}
-		if mapperMatchesDesired(m, ProtocolMapperClientRole, desiredConfig) {
+		if mapperMatchesDesired(m, "openid-connect", ProtocolMapperClientRole, desiredConfig) {
 			return nil
 		}
 		corrected := ProtocolMapper{
@@ -545,8 +579,71 @@ func (c *Client) RemoveClientRoleFromGroup(ctx context.Context, groupID, clientU
 }
 
 // ProtocolMapperAudience is the Keycloak protocol-mapper type that adds a
-// client's ID to a token's aud (included.client.audience).
+// client's ID (included.client.audience) or a literal string
+// (included.custom.audience) to a token's aud.
 const ProtocolMapperAudience = "oidc-audience-mapper"
+
+// ProtocolMapperUserAttribute is the Keycloak protocol-mapper type that writes
+// a user attribute into a token claim. With aggregate.attrs it joins the
+// values of the user's own attribute with those of the user's groups and their
+// parents (KeycloakModelUtils.resolveAttribute), so it carries group
+// attributes too.
+const ProtocolMapperUserAttribute = "oidc-usermodel-attribute-mapper"
+
+// CustomAudienceMapperConfig builds the desired oidc-audience-mapper config
+// that adds the literal audience to the access token's aud and to token
+// introspection, not to the ID token. included.client.audience is given as ""
+// so a client audience added by hand is a drift, corrected back to none.
+func CustomAudienceMapperConfig(audience string) map[string]string {
+	return map[string]string{
+		"included.client.audience":  "",
+		"included.custom.audience":  audience,
+		"id.token.claim":            "false",
+		"access.token.claim":        "true",
+		"introspection.token.claim": "true",
+	}
+}
+
+// UserAttributeMapperConfig builds the desired oidc-usermodel-attribute-mapper
+// config: attribute into claim as String values, in the access token and token
+// introspection, not in the ID token or userinfo.
+func UserAttributeMapperConfig(attribute, claim string, aggregate, multivalued bool) map[string]string {
+	return map[string]string{
+		"user.attribute":            attribute,
+		"claim.name":                claim,
+		"jsonType.label":            "String",
+		"aggregate.attrs":           strconv.FormatBool(aggregate),
+		"multivalued":               strconv.FormatBool(multivalued),
+		"id.token.claim":            "false",
+		"access.token.claim":        "true",
+		"userinfo.token.claim":      "false",
+		"introspection.token.claim": "true",
+	}
+}
+
+// DeleteProtocolMapper deletes the client's protocol mapper by its ID via
+// DELETE /admin/realms/{realm}/clients/{clientUUID}/protocol-mappers/models/{id}.
+// A mapper already gone is not an error.
+func (c *Client) DeleteProtocolMapper(ctx context.Context, clientUUID, id string) error {
+	path := c.adminPath("/clients/" + url.PathEscape(clientUUID) + "/protocol-mappers/models/" + url.PathEscape(id))
+	err := c.doJSON(ctx, http.MethodDelete, path, nil, nil)
+	if IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// GetServiceAccountUser returns the service account user of the client via
+// GET /admin/realms/{realm}/clients/{clientUUID}/service-account-user.
+// Keycloak refuses the request when the client has no service account.
+func (c *Client) GetServiceAccountUser(ctx context.Context, clientUUID string) (*User, error) {
+	path := c.adminPath("/clients/" + url.PathEscape(clientUUID) + "/service-account-user")
+	user := &User{}
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, user); err != nil {
+		return nil, err
+	}
+	return user, nil
+}
 
 // DeviceAuthorizationGrantAttr is the Keycloak client-attribute key that turns
 // on the OAuth 2.0 Device Authorization Grant (RFC 8628) for a client, "true"
@@ -560,9 +657,9 @@ const AccessTokenLifespanAttr = "access.token.lifespan"
 // AudienceMapperConfig builds the desired oidc-audience-mapper config: clientID
 // in the access token's aud and in token introspection, not in the ID token,
 // and no custom audience. The mapper adds both of its audiences when both are
-// set, and a config key the desired config leaves out is not compared
-// (mapperMatchesDesired), so the custom audience is given as "": a custom
-// audience added by hand is then a drift, corrected back to none.
+// set, so the custom audience is given as "": a custom audience added by hand
+// is a drift (mapperMatchesDesired), corrected back to none, and Keycloak
+// stores the "" as no value.
 func AudienceMapperConfig(clientID string) map[string]string {
 	return map[string]string{
 		"included.client.audience":  clientID,
@@ -587,7 +684,7 @@ func (c *Client) EnsureProtocolMapper(ctx context.Context, clientUUID string, de
 			if m.Name != desired.Name {
 				continue
 			}
-			if mapperMatchesDesired(m, desired.ProtocolMapper, desired.Config) {
+			if mapperMatchesDesired(m, desired.Protocol, desired.ProtocolMapper, desired.Config) {
 				return true, false, nil
 			}
 			corrected := desired

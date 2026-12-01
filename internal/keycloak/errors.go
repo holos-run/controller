@@ -51,6 +51,16 @@ func (e *APIError) IsConflict() bool {
 	return e.StatusCode == http.StatusConflict
 }
 
+// IsBadRequest reports whether err is an *APIError describing a 400 response.
+// It unwraps the error chain.
+func IsBadRequest(err error) bool {
+	var ae *APIError
+	if errors.As(err, &ae) {
+		return ae.StatusCode == http.StatusBadRequest
+	}
+	return false
+}
+
 // IsNotFound reports whether err is an *APIError describing a 404 response. It
 // unwraps the error chain, so it works on wrapped errors.
 func IsNotFound(err error) bool {

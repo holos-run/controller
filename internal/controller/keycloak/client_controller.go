@@ -3,7 +3,9 @@ package keycloak
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -50,6 +52,15 @@ const groupsClaimName = "groups"
 // ensures on a client with spec.ownAudience, and deletes from one without.
 const audienceMapperName = "own-audience"
 
+// Name prefixes of the protocol mappers the reconciler owns for
+// spec.audiences and spec.userAttributeClaims. A mapper whose name carries one
+// of them is the reconciler's: it is created, corrected and deleted to match
+// the spec. A mapper of any other name is never touched.
+const (
+	ownedAudienceMapperPrefix = "holos:audience:"
+	ownedClaimMapperPrefix    = "holos:claim:"
+)
+
 // ClientClient is the seam the Client reconciler drives Keycloak through.
 // It is the subset of internal/keycloak.Client's client, client-role,
 // protocol-mapper, and client-secret operations the reconciler needs, named as an
@@ -83,6 +94,11 @@ type ClientClient interface {
 	// DeleteProtocolMapperByName deletes the named protocol mapper when one is
 	// present, reporting whether it deleted one.
 	DeleteProtocolMapperByName(ctx context.Context, clientUUID, name string) (bool, error)
+	// ListProtocolMappers returns the client's protocol mappers.
+	ListProtocolMappers(ctx context.Context, clientUUID string) ([]keycloak.ProtocolMapper, error)
+	// DeleteProtocolMapper deletes the protocol mapper by its ID; one already
+	// gone is not an error.
+	DeleteProtocolMapper(ctx context.Context, clientUUID, id string) error
 
 	// GetClientSecret returns the confidential client's generated secret value, for
 	// delivery to the consumer's Secret.
@@ -293,6 +309,16 @@ func (r *ClientReconciler) convergeThenSucceed(ctx context.Context, logger logr.
 		}
 		return r.fail(ctx, kclient, err)
 	}
+	ownedChanged, err := r.ensureOwnedMappers(ctx, kc, kclient, clientUUID)
+	if ownedChanged {
+		updated = true
+	}
+	if err != nil {
+		if updated || created {
+			r.stampMutation(kclient)
+		}
+		return r.fail(ctx, kclient, err)
+	}
 	if err := r.deliverClientSecret(ctx, kc, kclient, clientUUID); err != nil {
 		return r.fail(ctx, kclient, err)
 	}
@@ -340,6 +366,10 @@ func (r *ClientReconciler) desiredClient(kclient *keycloakv1alpha1.Client) keycl
 	standard, fullScope := standardFlow(kclient), fullScopeAllowed(kclient)
 	c.StandardFlowEnabled = &standard
 	c.FullScopeAllowed = &fullScope
+	if sa := kclient.Spec.ServiceAccounts; sa != nil {
+		v := *sa
+		c.ServiceAccountsEnabled = &v
+	}
 	set, _ := tokenAttributes(kclient)
 	// The owner marker goes in the create itself, so the client never exists
 	// without the record that this resource created it.
@@ -429,6 +459,12 @@ func (r *ClientReconciler) updateClient(ctx context.Context, kc ClientClient, kc
 		StandardFlowEnabled: &standard,
 		FullScopeAllowed:    &fullScope,
 	}
+	// An omitted serviceAccounts leaves Keycloak's flag alone: turning it off
+	// deletes the service account user and its grants.
+	if sa := kclient.Spec.ServiceAccounts; sa != nil {
+		v := *sa
+		fields.ServiceAccountsEnabled = &v
+	}
 	// A confidential client gets any stale PKCE code-challenge attribute
 	// actively cleared, so an adopted client that previously required PKCE
 	// converges to no-PKCE; the device grant and the token lifespan are cleared
@@ -461,6 +497,11 @@ func clientMatchesDesired(existing *keycloak.OIDCClient, kclient *keycloakv1alph
 		return false
 	}
 	if (existing.FullScopeAllowed == nil || *existing.FullScopeAllowed) != fullScopeAllowed(kclient) {
+		return false
+	}
+	// A flag Keycloak did not report is read as its default, off. An omitted
+	// serviceAccounts is not compared.
+	if sa := kclient.Spec.ServiceAccounts; sa != nil && (existing.ServiceAccountsEnabled != nil && *existing.ServiceAccountsEnabled) != *sa {
 		return false
 	}
 	set, remove := tokenAttributes(kclient)
@@ -545,6 +586,80 @@ func (r *ClientReconciler) ensureAudienceMapper(ctx context.Context, kc ClientCl
 	recordKeycloakAPI(opEnsureAudienceMapper, err)
 	if err != nil {
 		return changed, fmt.Errorf("ensuring audience mapper on Keycloak client %q: %w", kclient.Spec.ClientID, err)
+	}
+	return changed, nil
+}
+
+// desiredOwnedMappers returns the protocol mappers spec.audiences and
+// spec.userAttributeClaims ask for, keyed by name.
+func desiredOwnedMappers(kclient *keycloakv1alpha1.Client) map[string]keycloak.ProtocolMapper {
+	desired := map[string]keycloak.ProtocolMapper{}
+	for _, aud := range kclient.Spec.Audiences {
+		name := ownedAudienceMapperPrefix + aud
+		desired[name] = keycloak.ProtocolMapper{
+			Name:           name,
+			Protocol:       "openid-connect",
+			ProtocolMapper: keycloak.ProtocolMapperAudience,
+			Config:         keycloak.CustomAudienceMapperConfig(aud),
+		}
+	}
+	for _, c := range kclient.Spec.UserAttributeClaims {
+		name := ownedClaimMapperPrefix + c.Claim
+		desired[name] = keycloak.ProtocolMapper{
+			Name:           name,
+			Protocol:       "openid-connect",
+			ProtocolMapper: keycloak.ProtocolMapperUserAttribute,
+			Config:         keycloak.UserAttributeMapperConfig(c.Attribute, c.Claim, c.Aggregate, c.Multivalued),
+		}
+	}
+	return desired
+}
+
+// ownedMapperName reports whether a protocol mapper of this name is one the
+// reconciler owns for spec.audiences or spec.userAttributeClaims.
+func ownedMapperName(name string) bool {
+	return strings.HasPrefix(name, ownedAudienceMapperPrefix) || strings.HasPrefix(name, ownedClaimMapperPrefix)
+}
+
+// ensureOwnedMappers converges the protocol mappers the reconciler owns for
+// spec.audiences and spec.userAttributeClaims: it creates a missing one,
+// corrects a drifted one, and deletes an owned one the spec no longer lists.
+// A mapper whose name lacks an owned prefix is never touched. It reports
+// whether it changed Keycloak.
+func (r *ClientReconciler) ensureOwnedMappers(ctx context.Context, kc ClientClient, kclient *keycloakv1alpha1.Client, clientUUID string) (bool, error) {
+	desired := desiredOwnedMappers(kclient)
+	names := make([]string, 0, len(desired))
+	for name := range desired {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	changed := false
+	for _, name := range names {
+		c, err := kc.EnsureProtocolMapper(ctx, clientUUID, desired[name])
+		recordKeycloakAPI(opEnsureOwnedMapper, err)
+		changed = changed || c
+		if err != nil {
+			return changed, fmt.Errorf("ensuring protocol mapper %q on Keycloak client %q: %w", name, kclient.Spec.ClientID, err)
+		}
+	}
+	mappers, err := kc.ListProtocolMappers(ctx, clientUUID)
+	recordKeycloakAPI(opListProtocolMappers, err)
+	if err != nil {
+		return changed, fmt.Errorf("listing protocol mappers on Keycloak client %q: %w", kclient.Spec.ClientID, err)
+	}
+	for _, m := range mappers {
+		if !ownedMapperName(m.Name) {
+			continue
+		}
+		if _, ok := desired[m.Name]; ok {
+			continue
+		}
+		err := kc.DeleteProtocolMapper(ctx, clientUUID, m.ID)
+		recordKeycloakAPI(opDeleteOwnedMapper, err)
+		if err != nil {
+			return changed, fmt.Errorf("deleting protocol mapper %q on Keycloak client %q: %w", m.Name, kclient.Spec.ClientID, err)
+		}
+		changed = true
 	}
 	return changed, nil
 }
