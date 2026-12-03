@@ -125,6 +125,22 @@ func ignoreNotFound(err error) error {
 	return ctrlshared.IgnoreMatching(err, quay.IsNotFound)
 }
 
+// goneOnDelete reports whether err says a Quay object a delete path looks for
+// is gone: the object is not found, or its organization is. Quay 3.17 answers a
+// robot request under a missing organization with 400 "Organization does not
+// exist", and nothing survives its organization, so a delete path reads that
+// as absent. A create path must not use this: there a missing organization
+// still has to be made.
+func goneOnDelete(err error) bool {
+	return quay.IsNotFound(err) || quay.IsOrganizationNotFound(err)
+}
+
+// ignoreGoneOnDelete maps an error goneOnDelete accepts to nil, so a delete
+// path's lookup of an absent object records as a successful Quay request.
+func ignoreGoneOnDelete(err error) error {
+	return ctrlshared.IgnoreMatching(err, goneOnDelete)
+}
+
 // ignoreConflict maps a Quay Conflict error to nil so a create whose 409 is an
 // expected claim-model branch (a racing actor created the object) records as a
 // successful Quay request rather than an error. Any other error passes through

@@ -852,3 +852,84 @@ func TestRobotReadyUnknownWhenOrganizationFails(t *testing.T) {
 	f.mustReconcile(ctx, t)
 	assertRobotCondition(t, getOrg(ctx, t, f.key), metav1.ConditionTrue, quayv1alpha1.ReasonRobotReady)
 }
+
+// TestRobotFinalizerClearsWhenQuayOrgGone deletes an Organization with
+// spec.robot whose Quay organization was already deleted through the API.
+// Quay 3.17 then answers every robot request with 400 "Organization does not
+// exist"; the finalizer must read that as an absent robot and marker and clear,
+// under every deletion policy, without recreating the organization.
+func TestRobotFinalizerClearsWhenQuayOrgGone(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy quayv1alpha1.DeletionPolicy
+	}{
+		{"orggonedefault", ""},
+		{"orggonedelete", quayv1alpha1.DeletionPolicyDelete},
+		{"orggoneorphan", quayv1alpha1.DeletionPolicyOrphan},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newRobotFixture(ctx, t, tc.name)
+			f.grant(ctx, t, k8sptr.To(testRobotSecret))
+			if tc.policy != "" {
+				org := getOrg(ctx, t, f.key)
+				org.Spec.DeletionPolicy = tc.policy
+				if err := shared.k8sClient.Update(ctx, org); err != nil {
+					t.Fatalf("setting deletionPolicy: %v", err)
+				}
+			}
+			f.mustReconcile(ctx, t)
+			assertRobotCondition(t, getOrg(ctx, t, f.key), metav1.ConditionTrue, quayv1alpha1.ReasonRobotReady)
+
+			f.fake.deleteOrgOutOfBand(tc.name)
+			if err := shared.k8sClient.Delete(ctx, getOrg(ctx, t, f.key)); err != nil {
+				t.Fatalf("deleting Organization: %v", err)
+			}
+			if _, err := f.reconcileStable(ctx, t); err != nil {
+				t.Fatalf("reconcile after the Quay organization is gone: %v", err)
+			}
+
+			if err := shared.k8sClient.Get(ctx, f.key, &quayv1alpha1.Organization{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("Organization not finalized: %v", err)
+			}
+			if !f.fake.callsContain("GetRobotGone:" + f.username()) {
+				t.Error("the robot cleanup never met the missing-organization 400")
+			}
+			if f.secret(ctx, t) != nil {
+				t.Error("robot Secret survived the Organization")
+			}
+			if f.fake.orgExists(tc.name) {
+				t.Error("the finalizer recreated the Quay organization")
+			}
+		})
+	}
+}
+
+// TestRobotOrganizationGone400IsErrorOnCreate pins that on the create path the
+// missing-organization 400 stays an error: the robot is not read as absent and
+// created, and RobotReady reports the failure.
+func TestRobotOrganizationGone400IsErrorOnCreate(t *testing.T) {
+	ctx := t.Context()
+	f := newRobotFixture(ctx, t, "orggonecreate")
+	f.grant(ctx, t, k8sptr.To(testRobotSecret))
+	f.fake.pushRobotGetErr = orgGoneError(http.MethodGet, "/api/v1/organization/orggonecreate/robots/"+testRobotName, "orggonecreate")
+
+	_, err := f.reconcileStable(ctx, t)
+	if err == nil {
+		t.Fatal("reconcile succeeded although Quay says the organization does not exist")
+	}
+	if !quay.IsOrganizationNotFound(err) {
+		t.Errorf("reconcile error %v does not carry the missing-organization 400", err)
+	}
+	if f.fake.callsContain("CreatePushRobot:" + f.username()) {
+		t.Error("the create path read the missing-organization 400 as an absent robot and created it")
+	}
+	assertRobotCondition(t, getOrg(ctx, t, f.key), metav1.ConditionFalse, quayv1alpha1.ReasonRobotError)
+	if f.secret(ctx, t) != nil {
+		t.Error("a robot Secret was delivered")
+	}
+
+	f.fake.pushRobotGetErr = nil
+	f.mustReconcile(ctx, t)
+	assertRobotCondition(t, getOrg(ctx, t, f.key), metav1.ConditionTrue, quayv1alpha1.ReasonRobotReady)
+}

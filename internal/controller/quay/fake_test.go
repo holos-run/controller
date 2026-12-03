@@ -78,6 +78,13 @@ type fakeOrgClient struct {
 	robotCreateErrs []error
 	// robotGetErr, when non-nil, is returned by GetOrganizationRobot.
 	robotGetErr error
+	// pushRobotGetErr, when non-nil, is returned by GetOrganizationRobot for a
+	// spec.robot robot (not the ownership marker).
+	pushRobotGetErr error
+	// goneOrgs names orgs deleted out of band (deleteOrgOutOfBand). Robot and
+	// prototype calls under such an org answer as Quay 3.17 does: HTTP 400
+	// "Organization does not exist: <org>".
+	goneOrgs map[string]bool
 
 	// robots records spec.robot robots keyed by "<org>+<shortname>"; the
 	// ownership-marker robot stays in markers. Each robot's token is a
@@ -114,6 +121,7 @@ func newFakeOrgClient(existing ...string) *fakeOrgClient {
 		teamSync:   map[string]string{},
 		prototypes: map[string][]quay.Prototype{},
 		robots:     map[string]quay.OrganizationRobot{},
+		goneOrgs:   map[string]bool{},
 		repos:      map[string][]string{},
 		repoPerms:  map[string]map[string]string{},
 	}
@@ -136,6 +144,19 @@ func notFoundError(name string) error {
 		Method:     http.MethodGet,
 		Path:       "/api/v1/organization/" + name,
 		Message:    "not found",
+	}
+}
+
+// orgGoneError builds the *APIError Quay 3.17 answers a robot request under a
+// missing organization with, body as marina's Quay gave it.
+func orgGoneError(method, path, org string) error {
+	msg := "Organization does not exist: " + org
+	return &quay.APIError{
+		StatusCode: http.StatusBadRequest,
+		Method:     method,
+		Path:       path,
+		Message:    msg,
+		Body:       `{"message":"` + msg + `"}`,
 	}
 }
 
@@ -178,6 +199,7 @@ func (f *fakeOrgClient) CreateOrganization(ctx context.Context, name, email stri
 	}
 	f.existing[name] = true
 	f.emails[name] = email
+	delete(f.goneOrgs, name)
 	return nil
 }
 
@@ -213,8 +235,15 @@ func (f *fakeOrgClient) DeleteOrganizationIfExists(ctx context.Context, name str
 func (f *fakeOrgClient) GetOrganizationRobot(ctx context.Context, org, shortname string) (*quay.OrganizationRobot, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.goneOrgs[org] {
+		f.record("GetRobotGone:" + org + "+" + shortname)
+		return nil, orgGoneError(http.MethodGet, "/api/v1/organization/"+org+"/robots/"+shortname, org)
+	}
 	if shortname != ownerRobotShortname {
 		f.record("GetPushRobot:" + org + "+" + shortname)
+		if f.pushRobotGetErr != nil {
+			return nil, f.pushRobotGetErr
+		}
 		r, ok := f.robots[org+"+"+shortname]
 		if !ok {
 			return nil, notFoundError(org + "+" + shortname)
@@ -235,6 +264,10 @@ func (f *fakeOrgClient) GetOrganizationRobot(ctx context.Context, org, shortname
 func (f *fakeOrgClient) CreateOrganizationRobot(ctx context.Context, org, shortname, description string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.goneOrgs[org] {
+		f.record("CreateRobotGone:" + org + "+" + shortname)
+		return orgGoneError(http.MethodPut, "/api/v1/organization/"+org+"/robots/"+shortname, org)
+	}
 	if shortname != ownerRobotShortname {
 		f.record("CreatePushRobot:" + org + "+" + shortname)
 		if f.onCreatePushRobot != nil {
@@ -328,6 +361,24 @@ func (f *fakeOrgClient) deleteRobotOutOfBand(org, shortname string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.robots, org+"+"+shortname)
+}
+
+// deleteOrgOutOfBand removes an org, its marker, robots and prototypes, as an
+// operator deleting it through the Quay API would, and marks it gone so robot
+// calls under it answer Quay 3.17's 400 "Organization does not exist".
+func (f *fakeOrgClient) deleteOrgOutOfBand(org string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.existing, org)
+	delete(f.emails, org)
+	delete(f.markers, org)
+	delete(f.prototypes, org)
+	for robot := range f.robots {
+		if strings.HasPrefix(robot, org+"+") {
+			delete(f.robots, robot)
+		}
+	}
+	f.goneOrgs[org] = true
 }
 
 // robot returns a spec.robot robot and whether it exists.
@@ -537,6 +588,9 @@ func (f *fakeOrgClient) ListPrototypes(ctx context.Context, org string) ([]quay.
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("ListPrototypes:" + org)
+	if f.goneOrgs[org] {
+		return nil, orgGoneError(http.MethodGet, "/api/v1/organization/"+org+"/prototypes", org)
+	}
 	if f.listPrototypesErr != nil {
 		return nil, f.listPrototypesErr
 	}

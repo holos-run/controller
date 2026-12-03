@@ -85,6 +85,30 @@ func ignoreNotFound(err error) error {
 	return err
 }
 
+// IsOrganizationNotFound reports whether the API responded that the
+// organization named in the request path does not exist. Quay 3.17 answers a
+// robot request under a missing organization with HTTP 400
+// {"message":"Organization does not exist: <org>"}.
+//
+// It is deliberately separate from IsNotFound: on a create path a missing
+// organization means the organization still has to be made, so the request
+// must fail rather than read as an absent child resource. A delete path may
+// treat it as success, since nothing under a missing organization survives.
+func (e *APIError) IsOrganizationNotFound() bool {
+	return e.StatusCode == http.StatusBadRequest && isAbsentOrganizationMessage(e.Message, e.Body)
+}
+
+// IsOrganizationNotFound reports whether err is an *APIError saying the
+// organization in the request path does not exist (see
+// APIError.IsOrganizationNotFound). It unwraps the error chain.
+func IsOrganizationNotFound(err error) bool {
+	var ae *APIError
+	if errors.As(err, &ae) {
+		return ae.IsOrganizationNotFound()
+	}
+	return false
+}
+
 // IsConflict reports whether err is an *APIError describing an already-exists
 // response (409 Conflict). It unwraps the error chain.
 func IsConflict(err error) bool {
@@ -132,6 +156,13 @@ func mapAbsentRobotToNotFound(err error) error {
 func isAbsentRobotMessage(message, body string) bool {
 	hay := strings.ToLower(message + " " + body)
 	return strings.Contains(hay, "could not find robot")
+}
+
+// isAbsentOrganizationMessage reports whether a Quay error message or body says
+// the organization does not exist.
+func isAbsentOrganizationMessage(message, body string) bool {
+	hay := strings.ToLower(message + " " + body)
+	return strings.Contains(hay, "organization does not exist")
 }
 
 // isAmbiguousNotificationDelete reports whether err is an *APIError describing

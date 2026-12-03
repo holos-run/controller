@@ -851,12 +851,14 @@ func (r *OrganizationReconciler) reconcileDelete(ctx context.Context, org *quayv
 // ownsViaMarker reports whether the durable server-side ownership marker on the
 // Quay org still names this CR (its UID), and whether that marker records created
 // provenance. A NotFound marker means the org carries no marker — it is not the
-// org this CR may delete. A non-marker Quay error is returned so the caller
-// requeues rather than guessing.
+// org this CR may delete. A missing organization, which Quay 3.17 answers with
+// 400 "Organization does not exist", reads the same way: there is nothing left
+// to delete. A non-marker Quay error is returned so the caller requeues rather
+// than guessing.
 func (r *OrganizationReconciler) ownsViaMarker(ctx context.Context, qc OrgClient, org *quayv1alpha1.Organization) (bool, bool, error) {
 	robot, err := qc.GetOrganizationRobot(ctx, org.Spec.Name, ownerRobotShortname)
-	recordQuayAPI(opGetOrganizationRobot, ignoreNotFound(err))
-	if quay.IsNotFound(err) {
+	recordQuayAPI(opGetOrganizationRobot, ignoreGoneOnDelete(err))
+	if goneOnDelete(err) {
 		return false, false, nil
 	}
 	if err != nil {
@@ -890,10 +892,12 @@ func (r *OrganizationReconciler) orphanOrganization(ctx context.Context, qc OrgC
 	return r.removeFinalizer(ctx, org)
 }
 
+// removeOwnerMarkerIfOwned deletes the holos-owner marker when it names this
+// CR. An absent marker or organization is success.
 func (r *OrganizationReconciler) removeOwnerMarkerIfOwned(ctx context.Context, qc OrgClient, org *quayv1alpha1.Organization) (quayMutation, error) {
 	robot, err := qc.GetOrganizationRobot(ctx, org.Spec.Name, ownerRobotShortname)
-	recordQuayAPI(opGetOrganizationRobot, ignoreNotFound(err))
-	if quay.IsNotFound(err) {
+	recordQuayAPI(opGetOrganizationRobot, ignoreGoneOnDelete(err))
+	if goneOnDelete(err) {
 		return quayMutation{}, nil
 	}
 	if err != nil {
