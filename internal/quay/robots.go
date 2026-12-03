@@ -88,9 +88,15 @@ func (c *Client) DeleteOrganizationRobot(ctx context.Context, org, shortname str
 }
 
 // DeleteOrganizationRobotIfExists deletes the org robot and returns nil when it
-// is already absent, so the call is idempotent.
+// is already absent, so the call is idempotent. A missing organization, which
+// Quay 3.17 answers with 400 "Organization does not exist: <org>", is success
+// too: no robot survives its organization.
 func (c *Client) DeleteOrganizationRobotIfExists(ctx context.Context, org, shortname string) error {
-	return ignoreNotFound(c.DeleteOrganizationRobot(ctx, org, shortname))
+	err := c.DeleteOrganizationRobot(ctx, org, shortname)
+	if IsOrganizationNotFound(err) {
+		return nil
+	}
+	return ignoreNotFound(err)
 }
 
 // RegenerateOrganizationRobotToken replaces the token of the org robot

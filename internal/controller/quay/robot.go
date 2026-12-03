@@ -563,12 +563,13 @@ func (r *OrganizationReconciler) ensureRobotPrototype(ctx context.Context, qc Or
 
 // deleteRobot deletes the robot username, and its default permissions, when
 // it carries this Organization's marker. An absent robot or organization is
-// success; a robot without the marker is left alone.
+// success, including Quay 3.17's 400 "Organization does not exist" for a robot
+// under a missing organization; a robot without the marker is left alone.
 func (r *OrganizationReconciler) deleteRobot(ctx context.Context, qc OrgClient, org *quayv1alpha1.Organization, username string) (quayMutation, error) {
 	shortname := robotShortname(username)
 	robot, err := qc.GetOrganizationRobot(ctx, org.Spec.Name, shortname)
-	recordQuayAPI(opGetOrganizationRobot, ignoreNotFound(err))
-	if quay.IsNotFound(err) {
+	recordQuayAPI(opGetOrganizationRobot, ignoreGoneOnDelete(err))
+	if goneOnDelete(err) {
 		return quayMutation{}, nil
 	}
 	if err != nil {
@@ -579,8 +580,8 @@ func (r *OrganizationReconciler) deleteRobot(ctx context.Context, qc OrgClient, 
 	}
 	mutation := quayMutation{}
 	protos, err := qc.ListPrototypes(ctx, org.Spec.Name)
-	recordQuayAPI(opListPrototypes, ignoreNotFound(err))
-	if err != nil && !quay.IsNotFound(err) {
+	recordQuayAPI(opListPrototypes, ignoreGoneOnDelete(err))
+	if err != nil && !goneOnDelete(err) {
 		return mutation, fmt.Errorf("listing default permissions in Quay organization %q: %w", org.Spec.Name, err)
 	}
 	for _, p := range robotPrototypes(protos, username) {
