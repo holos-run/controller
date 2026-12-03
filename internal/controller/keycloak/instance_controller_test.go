@@ -48,7 +48,7 @@ func containsToken(s, token string) bool { return strings.Contains(s, token) }
 
 func TestInstanceReconcile(t *testing.T) {
 	if shared == nil {
-		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make controller-test")
+		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make test")
 	}
 	ctx := context.Background()
 	const ns = "kc-instance-test"

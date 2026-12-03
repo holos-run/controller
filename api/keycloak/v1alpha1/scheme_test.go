@@ -52,10 +52,10 @@ func TestDeepCopyRoundTrip(t *testing.T) {
 		// URL-shaped clientId — the reconciler derives the clientId from the
 		// referenced CR's spec.clientId (see ClientRoleReference).
 		Spec: ClientSpec{
-			ClientID:     "https://my-app.holos.internal",
+			ClientID:     "https://my-app.example.com",
 			Type:         ClientTypeConfidential,
 			InstanceRef:  InstanceReference{Name: "holos", Namespace: "holos-controller"},
-			RedirectURIs: []string{"https://my-app.holos.internal/oauth2/callback"},
+			RedirectURIs: []string{"https://my-app.example.com/oauth2/callback"},
 			ClientRoles:  []ClientRoleReference{{ClientRef: "my-app", Role: "editor"}},
 			SecretRef:    &ClientSecretReference{Name: "my-app-oidc", Key: "client_secret"},
 			CABundle:     []byte("-----BEGIN CERTIFICATE-----"),

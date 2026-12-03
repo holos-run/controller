@@ -109,7 +109,7 @@ func TestCheckNoLegacyUserManagedGroups(t *testing.T) {
 
 func TestUserReconcileCreateAndLink(t *testing.T) {
 	if shared == nil {
-		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make controller-test")
+		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make test")
 	}
 	ctx := context.Background()
 	const ns = "kc-user-create"

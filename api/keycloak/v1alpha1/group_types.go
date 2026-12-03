@@ -17,7 +17,7 @@ import (
 // — the controller reserves and refuses nothing on org-policy grounds. ClientID is
 // the path for conferring a role on a client that has no same-namespace
 // Client CR (e.g. a platform client such as the in-cluster Quay client
-// https://quay.holos.internal), so the role surfaces in that client's token via its
+// https://quay.example.com), so the role surfaces in that client's token via its
 // per-client client-role mapper.
 //
 // +kubebuilder:validation:XValidation:rule="has(self.clientRef) != has(self.clientId)",message="exactly one of clientRef or clientId must be set"
@@ -36,7 +36,7 @@ type ClientRoleReference struct {
 	ClientRef string `json:"clientRef,omitempty"`
 
 	// ClientID names the target Keycloak clientId directly (e.g.
-	// https://quay.holos.internal), bypassing same-namespace Client CR
+	// https://quay.example.com), bypassing same-namespace Client CR
 	// resolution. It is the mechanism for conferring a role on a client that has no
 	// same-namespace Client CR (such as a platform client). It may name any
 	// client and confer any role name — the controller reserves nothing.

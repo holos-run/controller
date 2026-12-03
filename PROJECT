@@ -27,4 +27,75 @@ resources:
   kind: Repository
   path: go.holos.run/controller/api/quay/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: holos.run
+  group: keycloak
+  kind: Instance
+  path: go.holos.run/controller/api/keycloak/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: holos.run
+  group: keycloak
+  kind: Client
+  path: go.holos.run/controller/api/keycloak/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: holos.run
+  group: keycloak
+  kind: Group
+  path: go.holos.run/controller/api/keycloak/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: holos.run
+  group: keycloak
+  kind: GroupMembership
+  path: go.holos.run/controller/api/keycloak/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: holos.run
+  group: keycloak
+  kind: GroupAttribute
+  path: go.holos.run/controller/api/keycloak/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: holos.run
+  group: keycloak
+  kind: User
+  path: go.holos.run/controller/api/keycloak/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: holos.run
+  group: security
+  kind: ReferenceGrant
+  path: go.holos.run/controller/api/security/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: holos.run
+  group: substrate
+  kind: Atespace
+  path: go.holos.run/controller/api/substrate/v1alpha1
+  version: v1alpha1
 version: "3"
