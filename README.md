@@ -119,6 +119,17 @@ custodian read every user's full record. Custodians are never granted
 `view-members` or `manage-members`, and a legacy `manage-members` grant is
 removed.
 
+**Reaching the groups.** A custodian reaches a delegated group by ID,
+`GET /groups/{id}`, or by path, `GET /group-by-path/...`, and not by search:
+`GET /groups`, `/groups?search=`, `/groups/count` and a parent's `/children`
+answer 403. In Keycloak 26.8.2 with FGAP v2, listing and searching groups
+takes the `realm-management` client role `query-groups` as well, and with
+`adminPermissionsEnabled` only a realm admin (`realm-management`
+`realm-admin`, or the master realm's `admin`) may map any `realm-management`
+role (`RolePermissionsV2.canMapRealmAdminRole`). The controller's credential
+is deliberately not given `realm-admin`, so it does not confer
+`query-groups`, and search is not offered.
+
 **Enabling it** on an existing realm creates the `admin-permissions` client:
 
 ```sh
