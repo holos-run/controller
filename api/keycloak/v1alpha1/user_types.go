@@ -37,6 +37,12 @@ type IdentityProviderLink struct {
 	UserName string `json:"userName,omitempty"`
 }
 
+// UserPasswordSecretLabel is the label, set to "true", that makes the controller
+// watch a password Secret. A User's passwordSecretRef Secret that carries it
+// has a rotation applied promptly; a Secret without it is picked up at the
+// User's next resync.
+const UserPasswordSecretLabel = "keycloak.holos.run/user-password"
+
 // DefaultPasswordSecretKey is the Secret key a User's passwordSecretRef reads
 // when its key is omitted. It matches the password key of a
 // kubernetes.io/basic-auth Secret, so such a Secret fits as it is.
@@ -166,9 +172,12 @@ type UserSpec struct {
 	// set by this resource, when the value in the Secret changes, when
 	// passwordTemporary changes, or when the Keycloak user is created anew. A
 	// password the user changes in Keycloak is left alone until the Secret
-	// changes, so users can still change their own. The controller does not
-	// watch Secrets: a rotated Secret is picked up on the User's next resync,
-	// within an hour, or sooner when the User itself changes. While the Secret,
+	// changes, so users can still change their own. Label the Secret
+	// keycloak.holos.run/user-password=true and the controller watches it, so a
+	// rotation is applied within seconds, and the Secret's data is never
+	// cached. Without the label the controller does not watch the Secret: a
+	// rotation is picked up on the User's next resync, within an hour, or
+	// sooner when the User itself changes. While the Secret,
 	// its key or a needed ReferenceGrant is missing, the user is not created or
 	// updated in Keycloak; the User stays Ready=False until they appear. A
 	// password Keycloak refuses, for example under the realm's password policy,

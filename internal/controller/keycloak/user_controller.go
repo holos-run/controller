@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	keycloakv1alpha1 "go.holos.run/controller/api/keycloak/v1alpha1"
 	ctrlshared "go.holos.run/controller/internal/controller/shared"
@@ -983,6 +984,8 @@ func (r *UserReconciler) updateStatus(ctx context.Context, user *keycloakv1alpha
 	return ctrlshared.PatchStatusFrom(ctx, r.APIReader, r.Client, base, user, "User")
 }
 
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=list;watch
+
 // SetupWithManager wires the reconciler into the manager.
 func (r *UserReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.APIReader == nil {
@@ -1000,8 +1003,25 @@ func (r *UserReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := checkNoLegacyUserManagedGroups(context.Background(), r.APIReader); err != nil {
 		return err
 	}
+	// A rotated password Secret enqueues the Users that reference it. The watch
+	// runs on a cache of its own that holds only Secrets labeled
+	// keycloak.holos.run/user-password=true, as metadata: the manager cache's
+	// Secret selector is the Organization controller's robot label, and a
+	// selector cannot cover two label keys. A data change still bumps the
+	// resourceVersion, so it reaches the map function; the reconcile then reads
+	// the Secret through APIReader.
+	secrets, err := ctrlshared.NewSecretMetadataCache(mgr, keycloakv1alpha1.UserPasswordSecretLabel)
+	if err != nil {
+		return err
+	}
+	secretSource := source.Kind(secrets, client.Object(&metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}}),
+		handler.EnqueueRequestsFromMapFunc(r.usersForPasswordSecret),
+		// Every event passes except an Update that changes nothing, such as a
+		// periodic resync; a data change updates the resourceVersion.
+		predicate.ResourceVersionChangedPredicate{})
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&keycloakv1alpha1.User{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		WatchesRawSource(secretSource).
 		// Re-enqueue dependent users when their referenced Instance changes
 		// (e.g. it transitions to Ready), so a user blocked on InstanceNotReady
 		// recovers promptly rather than only on the requeueDependency backoff.
@@ -1040,6 +1060,39 @@ func checkNoLegacyUserManagedGroups(ctx context.Context, reader client.Reader) e
 	}
 	sort.Strings(offenders)
 	return fmt.Errorf("refusing to start User controller: legacy status.managedGroups entries remain on %s; apply the GroupMembership migration with the previous controller until the field is empty", strings.Join(offenders, ", "))
+}
+
+// usersForPasswordSecret maps a changed password Secret to the Users whose
+// passwordSecretRef names it: a User in the Secret's namespace that omits
+// passwordSecretRef.namespace, or a User anywhere that names the Secret's
+// namespace. A Secret without the keycloak.holos.run/user-password=true label
+// maps to nothing. A cross-namespace User is enqueued without a ReferenceGrant
+// check: the reconcile applies the grant before it reads the Secret.
+func (r *UserReconciler) usersForPasswordSecret(ctx context.Context, obj client.Object) []ctrlreconcile.Request {
+	if obj.GetLabels()[keycloakv1alpha1.UserPasswordSecretLabel] != "true" {
+		return nil
+	}
+	var users keycloakv1alpha1.UserList
+	if err := r.List(ctx, &users); err != nil {
+		log.FromContext(ctx).Error(err, "listing Users to map a password Secret change")
+		return nil
+	}
+	var requests []ctrlreconcile.Request
+	for i := range users.Items {
+		u := &users.Items[i]
+		ref := u.Spec.PasswordSecretRef
+		if ref == nil || ref.Name != obj.GetName() {
+			continue
+		}
+		namespace := ref.Namespace
+		if namespace == "" {
+			namespace = u.Namespace
+		}
+		if namespace == obj.GetNamespace() {
+			requests = append(requests, ctrlreconcile.Request{NamespacedName: types.NamespacedName{Namespace: u.Namespace, Name: u.Name}})
+		}
+	}
+	return requests
 }
 
 // usersForInstance maps a changed Instance to reconcile requests for

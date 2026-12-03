@@ -76,6 +76,12 @@ import (
 //     verbs themselves cannot carry a label selector, so the role would allow
 //     an unrestricted list; the controller does not make one.
 //
+// The User reconciler relies on the same list and watch verbs for a second
+// metadata-only Secret watch, on its own cache, restricted to Secrets labeled
+// keycloak.holos.run/user-password=true and stripped the same way, so a rotated
+// password Secret is applied promptly. Its marker is in
+// internal/controller/keycloak/user_controller.go.
+//
 // These verbs are cluster-wide because the target namespace is whatever a
 // ReferenceGrant allows; RBAC cannot narrow them to the Secrets the controller
 // wrote. The real gates are in the reconciler: a write needs a
@@ -186,8 +192,10 @@ func main() {
 	}
 
 	// Secrets are never read from the cache (reconcilers read them through
-	// the APIReader); the only Secret informer is the Organization
-	// controller's robot-Secret watch, restricted and stripped here. The
+	// the APIReader); the only Secret informer in this cache is the
+	// Organization controller's robot-Secret watch, restricted and stripped
+	// here. The User controller's password-Secret watch has a cache of its
+	// own, because one cache takes one label selector per type. The
 	// Atespace informer, when the reconciler is on, holds the served
 	// namespace's alone, so an Atespace anywhere else is never reconciled.
 	byObject := map[client.Object]cache.ByObject{
