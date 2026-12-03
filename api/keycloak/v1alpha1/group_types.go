@@ -55,8 +55,9 @@ type ClientRoleReference struct {
 
 // CustodianReference names a custodian group that may manage the membership of
 // the group declaring it (the custodian-approved membership model).
-// Members of the referenced custodian group may find the declaring group and
-// add or remove memberships through the Admin Console user's Groups tab. They may
+// Members of the referenced custodian group may open the declaring group by ID
+// or path through the Admin API and add or remove its memberships; they cannot
+// list or search groups (see GroupSpec.Custodians). They may
 // also view existing users throughout the realm and details of other delegated
 // role groups to find membership candidates. Group rosters are not granted.
 // Membership writes require both the candidate-user and target-group grants;
@@ -100,10 +101,13 @@ type GroupSpec struct {
 	// the Quay use case, for the platform-reserved Quay client where no
 	// tenant CR exists), plus the role name. A member of the group thereby holds the
 	// named client roles, which reach the target client's token via that client's
-	// per-client client-role mapper. The direct clientId path is tightly bounded
-	// (only the Quay client, only this role group's own project-prefixed role) so it
-	// cannot confer a foreign or platform role. Cross-service relying parties key on
-	// the group name in the shared groups claim, not on these roles.
+	// per-client client-role mapper. The direct clientId path may name any
+	// client and any role; the controller reserves nothing, though Keycloak
+	// may refuse the mapping (with FGAP v2 enabled it refuses to map any
+	// realm-management role unless the controller's credential is a realm
+	// admin).
+	// Cross-service relying parties key on the group name in the
+	// shared groups claim, not on these roles.
 	//
 	// +optional
 	// +listType=atomic
@@ -120,6 +124,13 @@ type GroupSpec struct {
 	// reports Ready=False and nothing is granted. Writing those policies needs
 	// the realm-management manage-realm role on the controller's credential.
 	// A group without custodians needs neither.
+	//
+	// A custodian reaches a delegated group by ID (GET /groups/{id}) or by
+	// path (GET /group-by-path/...), not by search: listing and searching
+	// groups (GET /groups, /groups/count, a parent's /children) answer 403.
+	// Searching would take the realm-management query-groups role as well, and
+	// with FGAP v2 enabled only a realm admin may map realm-management roles;
+	// the controller is deliberately not given realm-admin.
 	//
 	// +optional
 	// +listType=atomic
