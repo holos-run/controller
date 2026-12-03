@@ -37,7 +37,7 @@ func reconcileClientToSteady(t *testing.T, ctx context.Context, r *ClientReconci
 
 func TestClientReconcileCreatePublicWithRolesAndMapper(t *testing.T) {
 	if shared == nil {
-		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make controller-test")
+		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make test")
 	}
 	ctx := context.Background()
 	const ns = "kc-client-create"
@@ -48,10 +48,10 @@ func TestClientReconcileCreatePublicWithRolesAndMapper(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "my-project"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:     "https://my-project.holos.internal",
+			ClientID:     "https://my-project.example.com",
 			Type:         keycloakv1alpha1.ClientTypePublic,
 			InstanceRef:  keycloakv1alpha1.InstanceReference{Name: "kc"},
-			RedirectURIs: []string{"https://my-project.holos.internal/callback"},
+			RedirectURIs: []string{"https://my-project.example.com/callback"},
 			ClientRoles: []keycloakv1alpha1.ClientRoleReference{
 				{ClientRef: "my-project", Role: "my-project-owner"},
 				{ClientRef: "my-project", Role: "my-project-editor"},
@@ -72,10 +72,10 @@ func TestClientReconcileCreatePublicWithRolesAndMapper(t *testing.T) {
 	if !ok || status != metav1.ConditionTrue || reason != ReasonCreated {
 		t.Errorf("Ready = (%v, %v, %v), want (True, %s)", status, reason, ok, ReasonCreated)
 	}
-	if !fake.clientExists("https://my-project.holos.internal") {
+	if !fake.clientExists("https://my-project.example.com") {
 		t.Errorf("client was not created in Keycloak")
 	}
-	uuid := fake.clients["https://my-project.holos.internal"]
+	uuid := fake.clients["https://my-project.example.com"]
 	if !fake.clientRoleCreated(uuid, "my-project-owner") || !fake.clientRoleCreated(uuid, "my-project-editor") {
 		t.Errorf("declared client roles were not created; calls = %v", fake.calls)
 	}
@@ -104,7 +104,7 @@ func TestClientSteadyStateRefreshesValidationOnly(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "observe"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://observe.holos.internal",
+			ClientID:    "https://observe.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 		},
@@ -143,7 +143,7 @@ func TestClientSteadyStateRefreshesValidationOnly(t *testing.T) {
 
 func TestClientReconcileDescriptionPropagatedOnCreate(t *testing.T) {
 	if shared == nil {
-		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make controller-test")
+		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make test")
 	}
 	ctx := context.Background()
 	const ns = "kc-client-desc-create"
@@ -155,7 +155,7 @@ func TestClientReconcileDescriptionPropagatedOnCreate(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "desc-create"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://desc-create.holos.internal",
+			ClientID:    "https://desc-create.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 			Description: want,
@@ -170,7 +170,7 @@ func TestClientReconcileDescriptionPropagatedOnCreate(t *testing.T) {
 	key := client.ObjectKeyFromObject(kclient)
 	reconcileClientToSteady(t, ctx, r, key)
 
-	uuid := fake.clients["https://desc-create.holos.internal"]
+	uuid := fake.clients["https://desc-create.example.com"]
 	if uuid == "" {
 		t.Fatalf("client was not created in Keycloak; calls = %v", fake.calls)
 	}
@@ -193,7 +193,7 @@ func TestClientReconcileDescriptionDriftCorrected(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "desc-drift"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://desc-drift.holos.internal",
+			ClientID:    "https://desc-drift.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 			Description: want,
@@ -206,7 +206,7 @@ func TestClientReconcileDescriptionDriftCorrected(t *testing.T) {
 
 	fake := newFakeClient()
 	// Pre-existing client whose description was changed in the console (drift).
-	fake.seedClient("https://desc-drift.holos.internal", "drift-uuid")
+	fake.seedClient("https://desc-drift.example.com", "drift-uuid")
 	fake.seedClientDescription("drift-uuid", "console-set drift")
 	r, _ := newClientReconciler(fake, ns)
 	key := client.ObjectKeyFromObject(kclient)
@@ -230,7 +230,7 @@ func TestClientReconcileDescriptionClearedWhenOmitted(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "desc-clear"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://desc-clear.holos.internal",
+			ClientID:    "https://desc-clear.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 			// Description omitted.
@@ -244,7 +244,7 @@ func TestClientReconcileDescriptionClearedWhenOmitted(t *testing.T) {
 	fake := newFakeClient()
 	// Pre-existing client carrying a console-set description that the empty spec
 	// value must actively clear.
-	fake.seedClient("https://desc-clear.holos.internal", "clear-uuid")
+	fake.seedClient("https://desc-clear.example.com", "clear-uuid")
 	fake.seedClientDescription("clear-uuid", "stale console description")
 	r, _ := newClientReconciler(fake, ns)
 	key := client.ObjectKeyFromObject(kclient)
@@ -268,7 +268,7 @@ func TestClientReconcileAdoptExisting(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "existing"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://existing.holos.internal",
+			ClientID:    "https://existing.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 			Adopt:       true,
@@ -279,7 +279,7 @@ func TestClientReconcileAdoptExisting(t *testing.T) {
 	}
 
 	fake := newFakeClient()
-	fake.seedClient("https://existing.holos.internal", "existing-uuid") // pre-existing
+	fake.seedClient("https://existing.example.com", "existing-uuid") // pre-existing
 	r, _ := newClientReconciler(fake, ns)
 	key := client.ObjectKeyFromObject(kclient)
 	reconcileClientToSteady(t, ctx, r, key)
@@ -310,7 +310,7 @@ func TestClientReconcileConflictWithoutAdopt(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "foreign"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://foreign.holos.internal",
+			ClientID:    "https://foreign.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 			// Adopt defaults false.
@@ -321,7 +321,7 @@ func TestClientReconcileConflictWithoutAdopt(t *testing.T) {
 	}
 
 	fake := newFakeClient()
-	fake.seedClient("https://foreign.holos.internal", "foreign-uuid") // pre-existing, foreign
+	fake.seedClient("https://foreign.example.com", "foreign-uuid") // pre-existing, foreign
 	r, _ := newClientReconciler(fake, ns)
 	key := client.ObjectKeyFromObject(kclient)
 	reconcileClientToSteady(t, ctx, r, key)
@@ -352,7 +352,7 @@ func TestClientReconcilePublicSetsPKCE(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "pkce"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://pkce.holos.internal",
+			ClientID:    "https://pkce.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 		},
@@ -366,7 +366,7 @@ func TestClientReconcilePublicSetsPKCE(t *testing.T) {
 	key := client.ObjectKeyFromObject(kclient)
 	reconcileClientToSteady(t, ctx, r, key)
 
-	if got := fake.createdClientPKCE("https://pkce.holos.internal"); got != "S256" {
+	if got := fake.createdClientPKCE("https://pkce.example.com"); got != "S256" {
 		t.Errorf("public client PKCE attribute = %q, want S256", got)
 	}
 }
@@ -384,7 +384,7 @@ func TestClientReconcileConfidentialSecretDelivery(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "confidential"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://confidential.holos.internal",
+			ClientID:    "https://confidential.example.com",
 			Type:        keycloakv1alpha1.ClientTypeConfidential,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 			SecretRef:   &keycloakv1alpha1.ClientSecretReference{Name: "confidential-oidc", Key: "clientSecret"},
@@ -404,7 +404,7 @@ func TestClientReconcileConfidentialSecretDelivery(t *testing.T) {
 	if err := shared.k8sClient.Get(ctx, skey, delivered); err != nil {
 		t.Fatalf("delivered secret not found: %v", err)
 	}
-	uuid := fake.clients["https://confidential.holos.internal"]
+	uuid := fake.clients["https://confidential.example.com"]
 	want := "generated-secret-" + uuid
 	if got := string(delivered.Data["clientSecret"]); got != want {
 		t.Errorf("delivered clientSecret = %q, want %q", got, want)
@@ -447,7 +447,7 @@ func TestClientReconcileConfidentialClearsPKCE(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "conf"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://conf.holos.internal",
+			ClientID:    "https://conf.example.com",
 			Type:        keycloakv1alpha1.ClientTypeConfidential,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 			SecretRef:   &keycloakv1alpha1.ClientSecretReference{Name: "conf-oidc", Key: "clientSecret"},
@@ -459,7 +459,7 @@ func TestClientReconcileConfidentialClearsPKCE(t *testing.T) {
 	}
 
 	fake := newFakeClient()
-	fake.seedClient("https://conf.holos.internal", "conf-uuid") // pre-existing, with stale S256
+	fake.seedClient("https://conf.example.com", "conf-uuid") // pre-existing, with stale S256
 	r, _ := newClientReconciler(fake, ns)
 	key := client.ObjectKeyFromObject(kclient)
 	reconcileClientToSteady(t, ctx, r, key)
@@ -491,7 +491,7 @@ func TestClientReconcileSecretCollisionMissingKeyFails(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "collide"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://collide.holos.internal",
+			ClientID:    "https://collide.example.com",
 			Type:        keycloakv1alpha1.ClientTypeConfidential,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 			SecretRef:   &keycloakv1alpha1.ClientSecretReference{Name: "collide-oidc", Key: "clientSecret"},
@@ -542,7 +542,7 @@ func TestClientReconcilePreviouslyReservedIDsNowReconcile(t *testing.T) {
 	createIgnoreExists(t, ctx, newCredentialSecret(ns, keycloakv1alpha1.DefaultCredentialsSecretName))
 	readyInstance(t, ctx, ns, "kc")
 
-	for _, formerlyReserved := range []string{"argocd", "kargo", "https://quay.holos.internal", "realm-management"} {
+	for _, formerlyReserved := range []string{"argocd", "kargo", "https://quay.example.com", "realm-management"} {
 		kclient := &keycloakv1alpha1.Client{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "formerly-" + sanitize(formerlyReserved)},
 			Spec: keycloakv1alpha1.ClientSpec{
@@ -598,7 +598,7 @@ func TestClientReconcileReferenceGrant(t *testing.T) {
 		c := &keycloakv1alpha1.Client{
 			ObjectMeta: metav1.ObjectMeta{Namespace: clientNS, Name: name},
 			Spec: keycloakv1alpha1.ClientSpec{
-				ClientID:    "https://" + name + ".holos.internal",
+				ClientID:    "https://" + name + ".example.com",
 				Type:        keycloakv1alpha1.ClientTypePublic,
 				InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc", Namespace: instNS},
 			},
@@ -623,7 +623,7 @@ func TestClientReconcileReferenceGrant(t *testing.T) {
 		if status != metav1.ConditionFalse || reason != ReasonReferenceNotGranted {
 			t.Errorf("Ready = (%v, %v), want (False, %s)", status, reason, ReasonReferenceNotGranted)
 		}
-		if fake.clientExists("https://denied.holos.internal") {
+		if fake.clientExists("https://denied.example.com") {
 			t.Errorf("denied reference must not reach Keycloak")
 		}
 	})
@@ -655,7 +655,7 @@ func TestClientReconcileReferenceGrant(t *testing.T) {
 		if status != metav1.ConditionTrue || reason != ReasonCreated {
 			t.Errorf("Ready = (%v, %v), want (True, %s)", status, reason, ReasonCreated)
 		}
-		if !fake.clientExists("https://allowed.holos.internal") {
+		if !fake.clientExists("https://allowed.example.com") {
 			t.Errorf("granted reference should have provisioned the client")
 		}
 	})
@@ -674,10 +674,10 @@ func TestClientRenameTransferFlow(t *testing.T) {
 	old := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "old-client"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:     "https://transfer.holos.internal",
+			ClientID:     "https://transfer.example.com",
 			Type:         keycloakv1alpha1.ClientTypePublic,
 			InstanceRef:  keycloakv1alpha1.InstanceReference{Name: "kc"},
-			RedirectURIs: []string{"https://transfer.holos.internal/callback"},
+			RedirectURIs: []string{"https://transfer.example.com/callback"},
 			ClientRoles: []keycloakv1alpha1.ClientRoleReference{{
 				ClientRef: "old-client",
 				Role:      "transfer-owner",
@@ -715,17 +715,17 @@ func TestClientRenameTransferFlow(t *testing.T) {
 	if gotCalls := fake.callCount(); gotCalls != 0 {
 		t.Fatalf("orphan transfer should not call Keycloak; calls were %v", fake.calls)
 	}
-	if !fake.clientExists("https://transfer.holos.internal") {
+	if !fake.clientExists("https://transfer.example.com") {
 		t.Fatal("orphaned client should remain in Keycloak")
 	}
 
 	replacement := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "new-client"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:     "https://transfer.holos.internal",
+			ClientID:     "https://transfer.example.com",
 			Type:         keycloakv1alpha1.ClientTypePublic,
 			InstanceRef:  keycloakv1alpha1.InstanceReference{Name: "kc"},
-			RedirectURIs: []string{"https://transfer.holos.internal/callback"},
+			RedirectURIs: []string{"https://transfer.example.com/callback"},
 			ClientRoles: []keycloakv1alpha1.ClientRoleReference{{
 				ClientRef: "new-client",
 				Role:      "transfer-owner",
@@ -764,7 +764,7 @@ func TestClientRenameTransferFlow(t *testing.T) {
 	if _, err := reconcileClient(ctx, r, newKey); err != nil {
 		t.Fatalf("reconcile replacement delete: %v", err)
 	}
-	if fake.clientExists("https://transfer.holos.internal") {
+	if fake.clientExists("https://transfer.example.com") {
 		t.Fatal("transferred client should be deleted after explicit Delete")
 	}
 	if !fake.callsContain("DeleteClient:" + oldID) {
@@ -785,7 +785,7 @@ func TestClientDelete(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "del"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://del.holos.internal",
+			ClientID:    "https://del.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 		},
@@ -797,7 +797,7 @@ func TestClientDelete(t *testing.T) {
 	r, _ := newClientReconciler(fake, ns)
 	key := client.ObjectKeyFromObject(kclient)
 	reconcileClientToSteady(t, ctx, r, key)
-	if !fake.clientExists("https://del.holos.internal") {
+	if !fake.clientExists("https://del.example.com") {
 		t.Fatalf("client not provisioned before delete")
 	}
 
@@ -807,7 +807,7 @@ func TestClientDelete(t *testing.T) {
 	if _, err := reconcileClient(ctx, r, key); err != nil {
 		t.Fatalf("reconcile (delete): %v", err)
 	}
-	if fake.clientExists("https://del.holos.internal") {
+	if fake.clientExists("https://del.example.com") {
 		t.Errorf("created client was not deleted in Keycloak on finalize")
 	}
 	// The CR's finalizer should be gone, so it is fully removed.
@@ -830,7 +830,7 @@ func TestClientDeletionPolicy(t *testing.T) {
 		kclient := &keycloakv1alpha1.Client{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "orphan"},
 			Spec: keycloakv1alpha1.ClientSpec{
-				ClientID:       "https://orphan-client.holos.internal",
+				ClientID:       "https://orphan-client.example.com",
 				Type:           keycloakv1alpha1.ClientTypePublic,
 				InstanceRef:    keycloakv1alpha1.InstanceReference{Name: "kc"},
 				DeletionPolicy: keycloakv1alpha1.DeletionPolicyOrphan,
@@ -843,7 +843,7 @@ func TestClientDeletionPolicy(t *testing.T) {
 		r, _ := newClientReconciler(fake, ns)
 		key := client.ObjectKeyFromObject(kclient)
 		reconcileClientToSteady(t, ctx, r, key)
-		if !fake.clientExists("https://orphan-client.holos.internal") {
+		if !fake.clientExists("https://orphan-client.example.com") {
 			t.Fatalf("precondition: client should exist")
 		}
 		fake.resetCalls()
@@ -857,7 +857,7 @@ func TestClientDeletionPolicy(t *testing.T) {
 		if gotCalls := fake.callCount(); gotCalls != 0 {
 			t.Errorf("deletionPolicy Orphan made Keycloak calls: %v", fake.calls)
 		}
-		if !fake.clientExists("https://orphan-client.holos.internal") {
+		if !fake.clientExists("https://orphan-client.example.com") {
 			t.Errorf("orphaned client should remain in Keycloak")
 		}
 	})
@@ -866,7 +866,7 @@ func TestClientDeletionPolicy(t *testing.T) {
 		kclient := &keycloakv1alpha1.Client{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "adopted-delete"},
 			Spec: keycloakv1alpha1.ClientSpec{
-				ClientID:       "https://adopted-delete.holos.internal",
+				ClientID:       "https://adopted-delete.example.com",
 				Type:           keycloakv1alpha1.ClientTypePublic,
 				InstanceRef:    keycloakv1alpha1.InstanceReference{Name: "kc"},
 				Adopt:          true,
@@ -877,7 +877,7 @@ func TestClientDeletionPolicy(t *testing.T) {
 			t.Fatalf("create: %v", err)
 		}
 		fake := newFakeClient()
-		fake.seedClient("https://adopted-delete.holos.internal", "adopted-delete-uuid")
+		fake.seedClient("https://adopted-delete.example.com", "adopted-delete-uuid")
 		r, _ := newClientReconciler(fake, ns)
 		key := client.ObjectKeyFromObject(kclient)
 		reconcileClientToSteady(t, ctx, r, key)
@@ -892,7 +892,7 @@ func TestClientDeletionPolicy(t *testing.T) {
 		if _, err := reconcileClient(ctx, r, key); err != nil {
 			t.Fatalf("reconcile (delete): %v", err)
 		}
-		if fake.clientExists("https://adopted-delete.holos.internal") {
+		if fake.clientExists("https://adopted-delete.example.com") {
 			t.Errorf("adopted client with deletionPolicy Delete should be deleted")
 		}
 		if !fake.callsContain("DeleteClient:adopted-delete-uuid") {
@@ -904,7 +904,7 @@ func TestClientDeletionPolicy(t *testing.T) {
 		kclient := &keycloakv1alpha1.Client{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "adopted-replaced"},
 			Spec: keycloakv1alpha1.ClientSpec{
-				ClientID:       "https://adopted-replaced.holos.internal",
+				ClientID:       "https://adopted-replaced.example.com",
 				Type:           keycloakv1alpha1.ClientTypePublic,
 				InstanceRef:    keycloakv1alpha1.InstanceReference{Name: "kc"},
 				Adopt:          true,
@@ -915,11 +915,11 @@ func TestClientDeletionPolicy(t *testing.T) {
 			t.Fatalf("create: %v", err)
 		}
 		fake := newFakeClient()
-		fake.seedClient("https://adopted-replaced.holos.internal", "claimed-client-uuid")
+		fake.seedClient("https://adopted-replaced.example.com", "claimed-client-uuid")
 		r, _ := newClientReconciler(fake, ns)
 		key := client.ObjectKeyFromObject(kclient)
 		reconcileClientToSteady(t, ctx, r, key)
-		fake.seedClient("https://adopted-replaced.holos.internal", "replacement-client-uuid")
+		fake.seedClient("https://adopted-replaced.example.com", "replacement-client-uuid")
 		fake.resetCalls()
 
 		if err := shared.k8sClient.Delete(ctx, getKClient(t, ctx, key)); err != nil {
@@ -928,7 +928,7 @@ func TestClientDeletionPolicy(t *testing.T) {
 		if _, err := reconcileClient(ctx, r, key); err != nil {
 			t.Fatalf("reconcile (delete): %v", err)
 		}
-		if !fake.clientExists("https://adopted-replaced.holos.internal") {
+		if !fake.clientExists("https://adopted-replaced.example.com") {
 			t.Errorf("foreign replacement client must not be deleted")
 		}
 		if fake.callsContain("DeleteClient:replacement-client-uuid") {

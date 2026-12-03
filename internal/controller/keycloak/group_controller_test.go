@@ -49,7 +49,7 @@ func getGroup(t *testing.T, ctx context.Context, key client.ObjectKey) *keycloak
 
 func TestGroupReconcileCreate(t *testing.T) {
 	if shared == nil {
-		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make controller-test")
+		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make test")
 	}
 	ctx := context.Background()
 	const ns = "kc-group-create"
@@ -61,7 +61,7 @@ func TestGroupReconcileCreate(t *testing.T) {
 	kclient := &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "consumer"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://app.holos.internal",
+			ClientID:    "https://app.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 		},
@@ -86,7 +86,7 @@ func TestGroupReconcileCreate(t *testing.T) {
 	}
 
 	fake := newFakeClient("projects/my-project/custodians/owner")
-	fake.seedClient("https://app.holos.internal", "client-uuid")
+	fake.seedClient("https://app.example.com", "client-uuid")
 	fake.seedClientRole("client-uuid", "my-project-owner", "role-uuid")
 	fake.seedClient(adminPermissionsClientID, "perm-client-uuid")
 	r, recorder := newGroupReconciler(fake, ns)
@@ -469,7 +469,7 @@ func TestGroupDelete(t *testing.T) {
 		createIgnoreExists(t, ctx, &keycloakv1alpha1.Client{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "consumer-orphan"},
 			Spec: keycloakv1alpha1.ClientSpec{
-				ClientID:    "https://orphan-app.holos.internal",
+				ClientID:    "https://orphan-app.example.com",
 				Type:        keycloakv1alpha1.ClientTypePublic,
 				InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 			},
@@ -488,7 +488,7 @@ func TestGroupDelete(t *testing.T) {
 			t.Fatalf("create: %v", err)
 		}
 		fake := newFakeClient("projects/del/custodians/orphan")
-		fake.seedClient("https://orphan-app.holos.internal", "orphan-client-uuid")
+		fake.seedClient("https://orphan-app.example.com", "orphan-client-uuid")
 		fake.seedClientRole("orphan-client-uuid", "del-orphan", "orphan-role-uuid")
 		fake.seedClient(adminPermissionsClientID, "perm-client-uuid")
 		r, _ := newGroupReconciler(fake, ns)
@@ -718,7 +718,7 @@ func TestGroupClientRolePrune(t *testing.T) {
 	createIgnoreExists(t, ctx, &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "consumer"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://app.holos.internal",
+			ClientID:    "https://app.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 		},
@@ -739,7 +739,7 @@ func TestGroupClientRolePrune(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	fake := newFakeClient()
-	fake.seedClient("https://app.holos.internal", "client-uuid")
+	fake.seedClient("https://app.example.com", "client-uuid")
 	fake.seedClientRole("client-uuid", "rp-owner", "role-owner")
 	fake.seedClientRole("client-uuid", "rp-extra", "role-extra")
 	r, _ := newGroupReconciler(fake, ns)
@@ -768,7 +768,7 @@ func TestGroupClientRolePrune(t *testing.T) {
 	if !fake.roleAssigned(gid, "client-uuid", "rp-owner") {
 		t.Errorf("rp-owner should remain assigned")
 	}
-	if mcr := getGroup(t, ctx, key).Status.ManagedClientRoles; len(mcr) != 1 || mcr[0] != managedRoleKey("https://app.holos.internal", "rp-owner") {
+	if mcr := getGroup(t, ctx, key).Status.ManagedClientRoles; len(mcr) != 1 || mcr[0] != managedRoleKey("https://app.example.com", "rp-owner") {
 		t.Errorf("status.managedClientRoles = %v, want only the owner role", mcr)
 	}
 }
@@ -1135,7 +1135,7 @@ func TestGroupClientRolePartialFailureTracked(t *testing.T) {
 	createIgnoreExists(t, ctx, &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "consumer"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://app.holos.internal",
+			ClientID:    "https://app.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 		},
@@ -1156,7 +1156,7 @@ func TestGroupClientRolePartialFailureTracked(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	fake := newFakeClient()
-	fake.seedClient("https://app.holos.internal", "client-uuid")
+	fake.seedClient("https://app.example.com", "client-uuid")
 	fake.seedClientRole("client-uuid", "pf-a", "role-a")
 	fake.seedClientRole("client-uuid", "pf-fail", "role-fail")
 	// Fail the assignment of the second role only.
@@ -1172,7 +1172,7 @@ func TestGroupClientRolePartialFailureTracked(t *testing.T) {
 	got := getGroup(t, ctx, key)
 	found := false
 	for _, m := range got.Status.ManagedClientRoles {
-		if m == managedRoleKey("https://app.holos.internal", "pf-a") {
+		if m == managedRoleKey("https://app.example.com", "pf-a") {
 			found = true
 		}
 	}
@@ -1236,7 +1236,7 @@ func TestGroupAdoptedDeletePrunesManaged(t *testing.T) {
 	createIgnoreExists(t, ctx, &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "consumer"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://app.holos.internal",
+			ClientID:    "https://app.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 		},
@@ -1256,7 +1256,7 @@ func TestGroupAdoptedDeletePrunesManaged(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	fake := newFakeClient("projects/ap/roles/owner", "projects/ap/custodians/owner") // role group pre-exists → adopted
-	fake.seedClient("https://app.holos.internal", "client-uuid")
+	fake.seedClient("https://app.example.com", "client-uuid")
 	fake.seedClientRole("client-uuid", "ap-owner", "role-owner")
 	fake.seedClient(adminPermissionsClientID, "perm-client-uuid")
 	r, _ := newGroupReconciler(fake, ns)
@@ -1335,7 +1335,7 @@ func TestGroupInstanceNotReady(t *testing.T) {
 // second GetClientRole is made.
 func TestGroupConfersExistingRoleOnInternalClient(t *testing.T) {
 	if shared == nil {
-		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make controller-test")
+		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make test")
 	}
 	ctx := context.Background()
 	const ns = "kc-group-internal-client"
@@ -1401,7 +1401,7 @@ func TestGroupConfersExistingRoleOnInternalClient(t *testing.T) {
 // test now that the direct clientId path is fully general.
 func TestGroupConfersArbitraryRoleByClientID(t *testing.T) {
 	if shared == nil {
-		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make controller-test")
+		t.Skip("envtest not provisioned (KUBEBUILDER_ASSETS unset); run via make test")
 	}
 	ctx := context.Background()
 	// A namespace that deliberately does NOT equal the path's project segment, and a
@@ -1489,9 +1489,9 @@ func TestManagedRoleKeyRoundTrip(t *testing.T) {
 		clientID string
 		role     string
 	}{
-		{"plain", "https://app.holos.internal", "owner"},
-		{"slash in role", "https://app.holos.internal", "team/owner"},
-		{"slash in role and url client", "https://quay.holos.internal", "a/b/c"},
+		{"plain", "https://app.example.com", "owner"},
+		{"slash in role", "https://app.example.com", "team/owner"},
+		{"slash in role and url client", "https://quay.example.com", "a/b/c"},
 		{"bare client id", "realm-management", "manage/users"},
 	}
 	for _, tc := range cases {
@@ -1506,9 +1506,9 @@ func TestManagedRoleKeyRoundTrip(t *testing.T) {
 
 	// Legacy "<clientId>/<role>" entries (slash-free role names, as the removed
 	// guard required) must still decode via the LastIndex fallback.
-	gotClient, gotRole, ok := splitManagedRole("https://quay.holos.internal/my-project-owner")
-	if !ok || gotClient != "https://quay.holos.internal" || gotRole != "my-project-owner" {
-		t.Errorf("legacy decode = (%q, %q, %v), want (https://quay.holos.internal, my-project-owner, true)", gotClient, gotRole, ok)
+	gotClient, gotRole, ok := splitManagedRole("https://quay.example.com/my-project-owner")
+	if !ok || gotClient != "https://quay.example.com" || gotRole != "my-project-owner" {
+		t.Errorf("legacy decode = (%q, %q, %v), want (https://quay.example.com, my-project-owner, true)", gotClient, gotRole, ok)
 	}
 
 	// Malformed keys are rejected.
@@ -1538,7 +1538,7 @@ func TestGroupLegacyManagedRoleNotPrunedOnUpgrade(t *testing.T) {
 	createIgnoreExists(t, ctx, &keycloakv1alpha1.Client{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "consumer"},
 		Spec: keycloakv1alpha1.ClientSpec{
-			ClientID:    "https://app.holos.internal",
+			ClientID:    "https://app.example.com",
 			Type:        keycloakv1alpha1.ClientTypePublic,
 			InstanceRef: keycloakv1alpha1.InstanceReference{Name: "kc"},
 		},
@@ -1559,7 +1559,7 @@ func TestGroupLegacyManagedRoleNotPrunedOnUpgrade(t *testing.T) {
 	}
 
 	fake := newFakeClient()
-	fake.seedClient("https://app.holos.internal", "client-uuid")
+	fake.seedClient("https://app.example.com", "client-uuid")
 	fake.seedClientRole("client-uuid", "lg-owner", "role-owner")
 	r, _ := newGroupReconciler(fake, ns)
 	key := client.ObjectKeyFromObject(group)
@@ -1575,7 +1575,7 @@ func TestGroupLegacyManagedRoleNotPrunedOnUpgrade(t *testing.T) {
 	// Simulate a pre-upgrade controller's status: overwrite managedClientRoles with
 	// the legacy "<clientId>/<role>" encoding for the still-desired role.
 	got := getGroup(t, ctx, key)
-	got.Status.ManagedClientRoles = []string{"https://app.holos.internal/lg-owner"}
+	got.Status.ManagedClientRoles = []string{"https://app.example.com/lg-owner"}
 	if err := shared.k8sClient.Status().Update(ctx, got); err != nil {
 		t.Fatalf("seed legacy status: %v", err)
 	}
@@ -1588,7 +1588,7 @@ func TestGroupLegacyManagedRoleNotPrunedOnUpgrade(t *testing.T) {
 	if !fake.roleAssigned(gid, "client-uuid", "lg-owner") {
 		t.Errorf("still-desired lg-owner must NOT be revoked on upgrade; calls = %v", fake.calls)
 	}
-	if mcr := getGroup(t, ctx, key).Status.ManagedClientRoles; len(mcr) != 1 || mcr[0] != managedRoleKey("https://app.holos.internal", "lg-owner") {
-		t.Errorf("status.managedClientRoles = %v, want canonical [%q]", mcr, managedRoleKey("https://app.holos.internal", "lg-owner"))
+	if mcr := getGroup(t, ctx, key).Status.ManagedClientRoles; len(mcr) != 1 || mcr[0] != managedRoleKey("https://app.example.com", "lg-owner") {
+		t.Errorf("status.managedClientRoles = %v, want canonical [%q]", mcr, managedRoleKey("https://app.example.com", "lg-owner"))
 	}
 }

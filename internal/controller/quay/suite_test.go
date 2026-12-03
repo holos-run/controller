@@ -70,13 +70,13 @@ var shared *testEnv
 // installs the quay.holos.run CRDs from config/crd/holos-controller/bases,
 // registers the scheme, and builds a client. setup-envtest must have provisioned
 // the control-plane binaries and KUBEBUILDER_ASSETS must point at them — the
-// controller-test make target does this, and so does the dedicated CI step.
+// `make test` target does this, and so does the dedicated CI step.
 //
 // When KUBEBUILDER_ASSETS is unset the package is skipped rather than failed, so
 // the repo-wide `go test ./...` (the CI Go job, which does not provision
 // envtest) stays green: it cannot stand up a kube-apiserver and is not the job
 // that owns these tests. The envtest-backed reconcile tests run under
-// `make controller-test`, which both the developer workflow and CI invoke with
+// `make test`, which both the developer workflow and CI invoke with
 // the assets present.
 func TestMain(m *testing.M) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
@@ -93,7 +93,7 @@ func TestMain(m *testing.M) {
 
 	cfg, err := env.Start()
 	if err != nil {
-		panic("starting envtest (is KUBEBUILDER_ASSETS set? run via `make controller-test`): " + err.Error())
+		panic("starting envtest (is KUBEBUILDER_ASSETS set? run via `make test`): " + err.Error())
 	}
 
 	if err := quayv1alpha1.AddToScheme(scheme.Scheme); err != nil {

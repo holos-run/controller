@@ -71,7 +71,7 @@ var shared *testEnv
 //
 // When KUBEBUILDER_ASSETS is unset the package is skipped rather than failed, so
 // the repo-wide `go test ./...` (which does not provision envtest) stays green.
-// The envtest-backed reconcile tests run under `make controller-test`.
+// The envtest-backed reconcile tests run under `make test`.
 func TestMain(m *testing.M) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		os.Exit(0)
@@ -84,7 +84,7 @@ func TestMain(m *testing.M) {
 
 	cfg, err := env.Start()
 	if err != nil {
-		panic("starting envtest (is KUBEBUILDER_ASSETS set? run via `make controller-test`): " + err.Error())
+		panic("starting envtest (is KUBEBUILDER_ASSETS set? run via `make test`): " + err.Error())
 	}
 
 	if err := keycloakv1alpha1.AddToScheme(scheme.Scheme); err != nil {
