@@ -1900,3 +1900,181 @@ func TestUserNamesKeycloakErrorBacksOff(t *testing.T) {
 		t.Errorf("mutation stamp = (%v, %q), want the earlier mutations stamped SpecChange", got.Status.LastMutatedTime, got.Status.LastMutationReason)
 	}
 }
+
+// TestUserRepeatedKeycloakErrorKeepsMutationStamp starts from a User that
+// already shows a KeycloakError, then has a reconcile complete a mutation (a
+// password set from a changed Secret) before failing again with the same
+// error. The condition does not change, but the mutation's stamp and the
+// applied password digest must still be written.
+func TestUserRepeatedKeycloakErrorKeepsMutationStamp(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-repeat-error"
+	namesNamespace(t, ctx, ns)
+
+	fake := newFakeClient()
+	fake.setUserNamesErr = &keycloak.APIError{StatusCode: http.StatusInternalServerError, Method: http.MethodPut, Path: "/users/x", Message: "boom"}
+	key := seedNamesDriftedUser(t, ctx, ns, "vera", fake)
+	r, _ := newUserReconciler(fake, ns)
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (finalizer): %v", err)
+	}
+	if _, err := reconcileUser(ctx, r, key); err == nil {
+		t.Fatalf("first reconcile: want the names error")
+	}
+	first := getUser(t, ctx, key)
+	firstCond := meta.FindStatusCondition(first.Status.Conditions, ConditionReady)
+	if firstCond == nil || firstCond.Reason != ReasonKeycloakError {
+		t.Fatalf("Ready = %+v, want reason %s", firstCond, ReasonKeycloakError)
+	}
+	if first.Status.LastMutatedTime == nil || first.Status.AppliedPasswordHash == "" {
+		t.Fatalf("first reconcile did not persist its mutations: lastMutatedTime=%v appliedPasswordHash=%q", first.Status.LastMutatedTime, first.Status.AppliedPasswordHash)
+	}
+
+	// Change the password, so the next reconcile sets it in Keycloak before the
+	// names step fails again in the same way.
+	secret := &corev1.Secret{}
+	if err := shared.k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "vera-password"}, secret); err != nil {
+		t.Fatalf("get password secret: %v", err)
+	}
+	const changedPassword = "placeholder-changed-password"
+	secret.Data[corev1.BasicAuthPasswordKey] = []byte(changedPassword)
+	if err := shared.k8sClient.Update(ctx, secret); err != nil {
+		t.Fatalf("update password secret: %v", err)
+	}
+	time.Sleep(time.Second + 100*time.Millisecond)
+	if _, err := reconcileUser(ctx, r, key); err == nil {
+		t.Fatalf("second reconcile: want the names error again")
+	}
+	if pw, ok := fake.password(first.Status.UserID); !ok || pw.value != changedPassword {
+		t.Fatalf("password = (%+v, %v), want the changed Secret value set", pw, ok)
+	}
+
+	got := getUser(t, ctx, key)
+	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionReady)
+	if cond == nil || cond.Reason != ReasonKeycloakError || cond.Message != firstCond.Message {
+		t.Fatalf("Ready = %+v, want the same KeycloakError as before (%q)", cond, firstCond.Message)
+	}
+	if got.Status.AppliedPasswordHash == first.Status.AppliedPasswordHash {
+		t.Errorf("appliedPasswordHash not updated after the password was set")
+	}
+	if got.Status.LastMutatedTime == nil || !got.Status.LastMutatedTime.After(first.Status.LastMutatedTime.Time) {
+		t.Errorf("lastMutatedTime = %v, want after %v: the password set must be stamped", got.Status.LastMutatedTime, first.Status.LastMutatedTime)
+	}
+	if got.Status.LastMutationReason != keycloakv1alpha1.MutationReasonSpecChange {
+		t.Errorf("lastMutationReason = %q, want %q", got.Status.LastMutationReason, keycloakv1alpha1.MutationReasonSpecChange)
+	}
+}
+
+// TestUserNamesRejectedAtCreate covers a realm that refuses the names in the
+// create: the user is created without them, so it exists and can sign in, and
+// the names step reports NamesRejected without a backoff error.
+func TestUserNamesRejectedAtCreate(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-names-rejected-create"
+	namesNamespace(t, ctx, ns)
+
+	fake := newFakeClient()
+	fake.rejectCreateNames = true
+	// The realm refuses the names on update for the same reason.
+	fake.setUserNamesErr = &keycloak.APIError{StatusCode: http.StatusBadRequest, Method: http.MethodPut, Path: "/users/x", Message: "error-person-name-invalid-character"}
+	key := createNamedUser(t, ctx, ns, "wren", "Wren", "Example", false)
+	r, recorder := newUserReconciler(fake, ns)
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile (finalizer): %v", err)
+	}
+	result, err := reconcileUser(ctx, r, key)
+	if err != nil {
+		t.Fatalf("a name refused at create must not return an error for backoff, got %v", err)
+	}
+	if result.RequeueAfter != keycloakExternalResourceResync {
+		t.Errorf("RequeueAfter = %v, want the resync %v", result.RequeueAfter, keycloakExternalResourceResync)
+	}
+	if fake.createUserCount != 2 {
+		t.Errorf("CreateUser calls = %d, want 2: with the names, then without", fake.createUserCount)
+	}
+	if !fake.userExists("wren@example.com") {
+		t.Fatalf("user not created without its names")
+	}
+	assertUserNames(t, fake, "wren@example.com", "", "")
+	if n := fake.setUserNamesCalls(); n != 1 {
+		t.Errorf("SetUserNames calls = %d, want 1 from the names step", n)
+	}
+
+	got := getUser(t, ctx, key)
+	if status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady); status != metav1.ConditionFalse || reason != ReasonNamesRejected {
+		t.Errorf("Ready = (%v, %v), want (False, %s)", status, reason, ReasonNamesRejected)
+	}
+	if !got.Status.Created || got.Status.UserID == "" {
+		t.Errorf("create not recorded: created=%v userID=%q", got.Status.Created, got.Status.UserID)
+	}
+	if got.Status.LastMutatedTime == nil || got.Status.LastMutationReason != keycloakv1alpha1.MutationReasonSpecChange {
+		t.Errorf("mutation stamp = (%v, %q), want the create stamped SpecChange", got.Status.LastMutatedTime, got.Status.LastMutationReason)
+	}
+	assertEvent(t, recorder, ReasonNamesRejected)
+
+	// The next reconcile finds the user and does not create it again.
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("steady reconcile: %v", err)
+	}
+	if fake.createUserCount != 2 {
+		t.Errorf("CreateUser calls after a steady reconcile = %d, want 2", fake.createUserCount)
+	}
+	if status, reason, _ := conditionStatus(getUser(t, ctx, key).Status.Conditions, ConditionReady); status != metav1.ConditionFalse || reason != ReasonNamesRejected {
+		t.Errorf("Ready after a steady reconcile = (%v, %v), want (False, %s)", status, reason, ReasonNamesRejected)
+	}
+}
+
+// TestUserCreateBadRequestNotNames covers a create Keycloak refuses for a
+// reason other than the names: the create without names is refused too, so
+// the User reports a KeycloakError for backoff, and each reconcile tries the
+// create at most twice. A User without names is not created a second time.
+func TestUserCreateBadRequestNotNames(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const ns = "kc-user-create-bad-request"
+	namesNamespace(t, ctx, ns)
+
+	for _, tc := range []struct {
+		name        string
+		first, last string
+		wantCreates int
+	}{
+		{name: "xena", first: "Xena", last: "Example", wantCreates: 2},
+		{name: "yuri", wantCreates: 1},
+	} {
+		fake := newFakeClient()
+		const keycloakHint = "error-invalid-username"
+		fake.createUserErr = &keycloak.APIError{StatusCode: http.StatusBadRequest, Method: http.MethodPost, Path: "/users", Message: keycloakHint}
+		key := createNamedUser(t, ctx, ns, tc.name, tc.first, tc.last, false)
+		r, _ := newUserReconciler(fake, ns)
+		if _, err := reconcileUser(ctx, r, key); err != nil {
+			t.Fatalf("%s: reconcile (finalizer): %v", tc.name, err)
+		}
+		_, err := reconcileUser(ctx, r, key)
+		if err == nil || !keycloak.IsBadRequest(err) {
+			t.Fatalf("%s: reconcile error = %v, want the create's 400 for backoff", tc.name, err)
+		}
+		if fake.createUserCount != tc.wantCreates {
+			t.Errorf("%s: CreateUser calls = %d, want %d", tc.name, fake.createUserCount, tc.wantCreates)
+		}
+		got := getUser(t, ctx, key)
+		status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady)
+		if status != metav1.ConditionFalse || reason != ReasonKeycloakError {
+			t.Errorf("%s: Ready = (%v, %v), want (False, %s)", tc.name, status, reason, ReasonKeycloakError)
+		}
+		if got.Status.Created || got.Status.LastMutatedTime != nil {
+			t.Errorf("%s: a refused create recorded as a mutation: created=%v lastMutatedTime=%v", tc.name, got.Status.Created, got.Status.LastMutatedTime)
+		}
+		if fake.setUserNamesCalls() != 0 {
+			t.Errorf("%s: SetUserNames called without a user", tc.name)
+		}
+	}
+}

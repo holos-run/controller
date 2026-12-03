@@ -112,10 +112,12 @@ spec:
                   corrected to this value. Omitted or removed, the controller leaves the
                   Keycloak first name as it is and never clears it, so a name the user
                   entered on the profile form is kept. It may not start or end with
-                  whitespace. A name Keycloak refuses on an existing user, for example one
-                  its user profile does not allow, sets Ready=False with reason
-                  NamesRejected after the identity provider link and the password are
-                  applied, and is tried again at the next resync.
+                  whitespace. A name Keycloak refuses, for example one its user profile
+                  does not allow, sets Ready=False with reason NamesRejected after the
+                  identity provider link and the password are applied, and is tried again
+                  at the next resync. When Keycloak refuses the names in the create, the
+                  controller creates the user without them, so the user can still sign
+                  in.
                 maxLength: 255
                 type: string
                 x-kubernetes-validations:

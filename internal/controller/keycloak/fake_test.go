@@ -115,6 +115,11 @@ type fakeClient struct {
 	// createUserCount counts CreateUser calls, so a test asserts a present user is
 	// reused rather than duplicated (no second create).
 	createUserCount int
+	// rejectCreateNames makes CreateUser answer 400 to a user with a first or
+	// last name, as a realm whose user profile refuses the names does.
+	rejectCreateNames bool
+	// createUserErr, when non-nil, is returned by every CreateUser call.
+	createUserErr error
 	// groupMembers records each "<userID>/<groupID>" the reconciler joined, so a
 	// test asserts membership assignment and pruning.
 	groupMembers map[string]bool
@@ -721,6 +726,12 @@ func (f *fakeClient) CreateUser(ctx context.Context, user keycloak.User) (string
 	defer f.mu.Unlock()
 	f.record("CreateUser:" + user.Email)
 	f.createUserCount++
+	if f.createUserErr != nil {
+		return "", f.createUserErr
+	}
+	if f.rejectCreateNames && (user.FirstName != "" || user.LastName != "") {
+		return "", &keycloak.APIError{StatusCode: http.StatusBadRequest, Method: http.MethodPost, Path: "/users", Message: "error-person-name-invalid-character"}
+	}
 	if _, ok := f.users[user.Email]; ok {
 		return "", &keycloak.APIError{StatusCode: http.StatusConflict, Method: http.MethodPost, Path: "/users", Message: "user exists"}
 	}
