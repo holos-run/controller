@@ -1,10 +1,9 @@
 package quay
 
 import (
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+
+	ctrlshared "go.holos.run/controller/internal/controller/shared"
 )
 
 // RobotSecretCacheByObject is the manager cache configuration for Secrets.
@@ -22,33 +21,9 @@ import (
 // at a robot's secretRef, is still re-checked on the Organization's own
 // events, the ReferenceGrant watch and the hourly resync.
 func RobotSecretCacheByObject() cache.ByObject {
-	return cache.ByObject{
-		Label:     labels.SelectorFromSet(labels.Set{robotSecretLabel: "true"}),
-		Transform: stripRobotSecretMetadata,
-	}
+	return ctrlshared.SecretByObject(robotSecretLabel, robotOwnerAnnotation)
 }
 
 // stripRobotSecretMetadata trims a cached Secret, or its metadata, to what the
-// watch's map function reads. It drops managed fields, every annotation but
-// the ownership one, owner references, finalizers and, on a full Secret, the
-// data.
-func stripRobotSecretMetadata(in any) (any, error) {
-	if s, ok := in.(*corev1.Secret); ok {
-		s.Data = nil
-		s.StringData = nil
-	}
-	obj, err := meta.Accessor(in)
-	if err != nil {
-		// A tombstone or another non-object passes through unchanged.
-		return in, nil
-	}
-	obj.SetManagedFields(nil)
-	obj.SetOwnerReferences(nil)
-	obj.SetFinalizers(nil)
-	var kept map[string]string
-	if v, ok := obj.GetAnnotations()[robotOwnerAnnotation]; ok {
-		kept = map[string]string{robotOwnerAnnotation: v}
-	}
-	obj.SetAnnotations(kept)
-	return in, nil
-}
+// watch's map function reads, keeping the ownership annotation.
+var stripRobotSecretMetadata = ctrlshared.StripSecretMetadata(robotOwnerAnnotation)
