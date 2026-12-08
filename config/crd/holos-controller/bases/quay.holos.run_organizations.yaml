@@ -309,12 +309,20 @@ spec:
                                   starts with its url, so the one Secret covers every repository in the
                                   organization, those created later included; the trailing slash keeps
                                   it from covering another organization whose name starts with this one.
-                                  The Secret has to be in Argo CD's namespace.
+                                  The Secret has to be in Argo CD's namespace. Across spec.robots, an
+                                  Organization delivers at most one ArgoCD Secret per namespace:
+                                  Argo CD uses the first of two templates with the same url, which
+                                  could hand a pull-only reader the push robot's token. A second one
+                                  sets RobotsReady False with reason RobotSecretConflict, and no
+                                  spec.robots robot is created or Secret written until it is gone.
                                 - Kargo: type Opaque, labeled kargo.akuity.io/cred-type: image, with
                                   the keys repoURL ("^<registry>/<organization>/" with the registry's
                                   dots escaped), repoURLIsRegex ("true"), username and password, which
                                   match every image in the organization. The Secret has to be in the
-                                  Kargo Project's namespace.
+                                  Kargo Project's namespace. Across spec.robots, an Organization
+                                  delivers at most one Kargo Secret per namespace, since Kargo too
+                                  uses the first credential that matches; a second one is refused in
+                                  the same way.
                             enum:
                             - DockerConfigJSON
                             - ArgoCD

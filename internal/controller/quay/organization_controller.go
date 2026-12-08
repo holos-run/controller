@@ -596,6 +596,10 @@ func (r *OrganizationReconciler) reconcileTeamsThenSucceed(ctx context.Context, 
 		if mutation.Mutated {
 			r.stampMutation(org, mutation.HealedDrift)
 		}
+		// spec.robot is not checked on this pass: do not leave it a stale True.
+		if org.Spec.Robot != nil {
+			markConditionUnknown(org, quayv1alpha1.ConditionRobotReady, "the robot was not checked because the spec.robots cleanup failed")
+		}
 		return r.robotsFailed(ctx, logger, org, err)
 	}
 	robotMutation, err := r.reconcileRobot(ctx, qc, org)

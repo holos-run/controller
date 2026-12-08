@@ -693,6 +693,22 @@ type ownedSecret struct {
 	Labels      map[string]string
 	Annotations map[string]string
 	Data        map[string][]byte
+	// OwnedLabels are labels the controller manages on the Secret: one that
+	// is not in Labels is removed, so a Secret whose form changed does not
+	// keep the label its old reader selects it by.
+	OwnedLabels []string
+}
+
+// staleLabels reports whether labels hold an owned label desired lacks.
+func (d ownedSecret) staleLabels(labels map[string]string) bool {
+	for _, k := range d.OwnedLabels {
+		if _, want := d.Labels[k]; !want {
+			if _, ok := labels[k]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // writeOwnedSecret creates the Secret at ref with the desired content, or
@@ -737,7 +753,7 @@ func (r *OrganizationReconciler) writeOwnedSecret(ctx context.Context, org *quay
 		}
 		return fmt.Errorf("robot Secret %s/%s had type %s; deleted it to recreate it as %s", ref.Namespace, ref.Name, existing.Type, desired.Type)
 	}
-	if secretDataEqual(existing.Data, desired.Data) && mapHas(existing.Labels, desired.Labels) && mapHas(existing.Annotations, desired.Annotations) {
+	if secretDataEqual(existing.Data, desired.Data) && mapHas(existing.Labels, desired.Labels) && !desired.staleLabels(existing.Labels) && mapHas(existing.Annotations, desired.Annotations) {
 		return nil
 	}
 	updated := existing.DeepCopy()
@@ -745,6 +761,9 @@ func (r *OrganizationReconciler) writeOwnedSecret(ctx context.Context, org *quay
 	updated.StringData = nil
 	if updated.Labels == nil {
 		updated.Labels = map[string]string{}
+	}
+	for _, k := range desired.OwnedLabels {
+		delete(updated.Labels, k)
 	}
 	for k, v := range desired.Labels {
 		updated.Labels[k] = v
