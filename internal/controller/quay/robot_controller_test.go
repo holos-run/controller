@@ -620,33 +620,37 @@ func TestRobotGrantFromOtherReferrerDoesNotAuthorizeWrite(t *testing.T) {
 // the Secret, while the rest of the reconcile cannot get past Quay, the
 // credential or the org claim: the Secret must still go, and the token
 // revocation must be recorded for when Quay is reachable.
+// robotReconcileFailures are ways a reconcile fails before it reaches the
+// robot, each returning the function that undoes it.
+var robotReconcileFailures = map[string]func(ctx context.Context, t *testing.T, f *robotFixture) (restore func()){
+	"Quay error": func(_ context.Context, _ *testing.T, f *robotFixture) func() {
+		f.fake.getErr = &quay.APIError{StatusCode: http.StatusBadGateway, Method: http.MethodGet, Path: "/api/v1/organization/x", Message: "bad gateway"}
+		return func() { f.fake.getErr = nil }
+	},
+	"org conflict": func(_ context.Context, _ *testing.T, f *robotFixture) func() {
+		saved := f.fake.markers[f.key.Name]
+		f.fake.markers[f.key.Name] = "created:00000000-0000-0000-0000-000000000000"
+		return func() { f.fake.markers[f.key.Name] = saved }
+	},
+	"missing credential": func(ctx context.Context, t *testing.T, f *robotFixture) func() {
+		cred := &corev1.Secret{}
+		key := types.NamespacedName{Namespace: f.orgNS, Name: "holos-controller-quay-creds"}
+		if err := shared.k8sClient.Get(ctx, key, cred); err != nil {
+			t.Fatalf("getting credential: %v", err)
+		}
+		if err := shared.k8sClient.Delete(ctx, cred); err != nil {
+			t.Fatalf("deleting credential: %v", err)
+		}
+		return func() {
+			if err := shared.k8sClient.Create(ctx, newCredentialSecret(f.orgNS, "holos-controller-quay-creds")); err != nil {
+				t.Fatalf("restoring credential: %v", err)
+			}
+		}
+	},
+}
+
 func TestRobotSecretWithdrawnWhileReconcileFails(t *testing.T) {
-	failures := map[string]func(ctx context.Context, t *testing.T, f *robotFixture) (restore func()){
-		"Quay error": func(_ context.Context, _ *testing.T, f *robotFixture) func() {
-			f.fake.getErr = &quay.APIError{StatusCode: http.StatusBadGateway, Method: http.MethodGet, Path: "/api/v1/organization/x", Message: "bad gateway"}
-			return func() { f.fake.getErr = nil }
-		},
-		"org conflict": func(_ context.Context, _ *testing.T, f *robotFixture) func() {
-			saved := f.fake.markers[f.key.Name]
-			f.fake.markers[f.key.Name] = "created:00000000-0000-0000-0000-000000000000"
-			return func() { f.fake.markers[f.key.Name] = saved }
-		},
-		"missing credential": func(ctx context.Context, t *testing.T, f *robotFixture) func() {
-			cred := &corev1.Secret{}
-			key := types.NamespacedName{Namespace: f.orgNS, Name: "holos-controller-quay-creds"}
-			if err := shared.k8sClient.Get(ctx, key, cred); err != nil {
-				t.Fatalf("getting credential: %v", err)
-			}
-			if err := shared.k8sClient.Delete(ctx, cred); err != nil {
-				t.Fatalf("deleting credential: %v", err)
-			}
-			return func() {
-				if err := shared.k8sClient.Create(ctx, newCredentialSecret(f.orgNS, "holos-controller-quay-creds")); err != nil {
-					t.Fatalf("restoring credential: %v", err)
-				}
-			}
-		},
-	}
+	failures := robotReconcileFailures
 	for name, fail := range failures {
 		t.Run("grant withdrawn/"+name, func(t *testing.T) {
 			ctx := t.Context()

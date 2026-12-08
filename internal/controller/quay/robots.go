@@ -146,6 +146,36 @@ func robotsNotGrantedError(org *quayv1alpha1.Organization, refs []quayv1alpha1.R
 	}
 }
 
+// readerConflict returns a message when spec.robots delivers more than one
+// ArgoCD or more than one Kargo Secret into one namespace, or "". Argo CD and
+// Kargo each use the first credential that matches a URL, so a second one in
+// the namespace could hand a pull-only reader the push robot's token. A CEL
+// rule cannot say this within the API server's cost budget, since it compares
+// every Secret of every robot with every other, so the reconcile refuses it
+// before any robot is created or Secret written.
+func readerConflict(org *quayv1alpha1.Organization) string {
+	type key struct {
+		format    quayv1alpha1.RobotSecretFormat
+		namespace string
+	}
+	seen := map[key]string{}
+	for _, want := range org.Spec.Robots {
+		for _, s := range want.Secrets {
+			f := robotSecretFormat(s.Format)
+			if f == quayv1alpha1.RobotSecretFormatDockerConfigJSON {
+				continue
+			}
+			k := key{f, s.Namespace}
+			if prev, ok := seen[k]; ok {
+				return fmt.Sprintf("spec.robots delivers more than one %s Secret into namespace %s (%s and %s); %s uses the first credential that matches, so at most one is allowed per namespace",
+					f, s.Namespace, prev, s.Name, f)
+			}
+			seen[k] = s.Name
+		}
+	}
+	return ""
+}
+
 // duplicateRobotSecret returns a Secret named more than once across
 // spec.robot and spec.robots, or "" when none is.
 func duplicateRobotSecret(org *quayv1alpha1.Organization) string {
@@ -322,6 +352,10 @@ func (r *OrganizationReconciler) ensureRobots(ctx context.Context, qc OrgClient,
 			reason:  quayv1alpha1.ReasonRobotSecretConflict,
 			message: fmt.Sprintf("Secret %s is named more than once across spec.robot and spec.robots; each Secret carries one robot's credential", dup),
 		}
+	}
+
+	if msg := readerConflict(org); msg != "" {
+		return mutation, &robotNotReady{reason: quayv1alpha1.ReasonRobotSecretConflict, message: msg}
 	}
 
 	recorded := make([]quayv1alpha1.OrganizationRobotStatus, len(org.Status.Robots))
@@ -504,8 +538,9 @@ func (r *OrganizationReconciler) ensureOneRobot(ctx context.Context, qc OrgClien
 // robotsSecretContent builds a spec.robots Secret in format.
 func robotsSecretContent(org *quayv1alpha1.Organization, format quayv1alpha1.RobotSecretFormat, registry, username, token string) (ownedSecret, error) {
 	out := ownedSecret{
-		Type:   corev1.SecretTypeOpaque,
-		Labels: map[string]string{robotSecretLabel: "true"},
+		Type:        corev1.SecretTypeOpaque,
+		Labels:      map[string]string{robotSecretLabel: "true"},
+		OwnedLabels: []string{argoCDSecretTypeLabel, kargoCredTypeLabel},
 		Annotations: map[string]string{
 			robotOwnerAnnotation:       robotOwnerValue(org),
 			robotNameAnnotation:        username,
