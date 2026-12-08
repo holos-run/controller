@@ -80,6 +80,11 @@ const (
 	// Quay, holds its role on every repository and in a default permission, and
 	// its credential is in the Secret spec.robot.secretRef names.
 	ConditionRobotReady = "RobotReady"
+	// ConditionRobotsReady reports whether every robot in an Organization's
+	// spec.robots exists in Quay, holds its role on every repository and in a
+	// default permission, and its credential is in every Secret its secrets
+	// list names.
+	ConditionRobotsReady = "RobotsReady"
 )
 
 // Condition reasons used by quay.holos.run resources. Reasons are stable,
@@ -116,4 +121,7 @@ const (
 	// ReasonRobotError: a Quay or Kubernetes call for the robot failed; the
 	// controller retries.
 	ReasonRobotError = "RobotError"
+	// ReasonRobotsReady: every spec.robots robot, its repository grants, its
+	// default permission and its Secrets are in place.
+	ReasonRobotsReady = "RobotsReady"
 )
