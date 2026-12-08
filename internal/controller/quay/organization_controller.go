@@ -278,6 +278,11 @@ func (r *OrganizationReconciler) reconcileNormal(ctx context.Context, logger log
 	if err != nil {
 		return r.robotFailed(ctx, logger, org, &robotError{err: err})
 	}
+	robotsChanged, err := r.withdrawRobotsSecrets(ctx, org)
+	if err != nil {
+		return r.robotsFailed(ctx, logger, org, &robotError{err: err})
+	}
+	changed = changed || robotsChanged
 	if changed {
 		if err := r.persistStatus(ctx, org); err != nil {
 			return ctrl.Result{}, fmt.Errorf("recording withdrawn robot Secret: %w", err)
@@ -581,8 +586,18 @@ func (r *OrganizationReconciler) reconcileTeamsThenSucceed(ctx context.Context, 
 		return r.fail(ctx, org, err, managedChanged || mutation.Mutated)
 	}
 
-	// The robot comes after the org and its teams: it is granted on the org's
-	// repositories and delivered only once the org itself is in hand.
+	// The robots come after the org and its teams: they are granted on the
+	// org's repositories and delivered only once the org itself is in hand.
+	// spec.robots cleans up first, so a robot handed over to spec.robot has its
+	// withdrawn token regenerated before spec.robot delivers it.
+	robotsMutation, err := r.cleanupRobots(ctx, qc, org)
+	mutation = mutation.or(robotsMutation)
+	if err != nil {
+		if mutation.Mutated {
+			r.stampMutation(org, mutation.HealedDrift)
+		}
+		return r.robotsFailed(ctx, logger, org, err)
+	}
 	robotMutation, err := r.reconcileRobot(ctx, qc, org)
 	mutation = mutation.or(robotMutation)
 	if err != nil {
@@ -595,6 +610,18 @@ func (r *OrganizationReconciler) reconcileTeamsThenSucceed(ctx context.Context, 
 		setCondition(&org.Status.Conditions, quayv1alpha1.ConditionRobotReady, string(metav1.ConditionTrue), quayv1alpha1.ReasonRobotReady,
 			fmt.Sprintf("robot %q holds %s on every repository and its credential is in Secret %s/%s",
 				org.Status.Robot.Name, org.Spec.Robot.Role, org.Spec.Robot.SecretRef.Namespace, org.Spec.Robot.SecretRef.Name), org.Generation)
+	}
+	robotsMutation, err = r.ensureRobots(ctx, qc, org)
+	mutation = mutation.or(robotsMutation)
+	if err != nil {
+		if mutation.Mutated {
+			r.stampMutation(org, mutation.HealedDrift)
+		}
+		return r.robotsFailed(ctx, logger, org, err)
+	}
+	if len(org.Spec.Robots) > 0 {
+		setCondition(&org.Status.Conditions, quayv1alpha1.ConditionRobotsReady, string(metav1.ConditionTrue), quayv1alpha1.ReasonRobotsReady,
+			robotsReadyMessage(org), org.Generation)
 	}
 	if mutation.Mutated {
 		r.stampMutation(org, mutation.HealedDrift)
@@ -611,6 +638,15 @@ func (r *OrganizationReconciler) reconcileTeamsThenSucceed(ctx context.Context, 
 // status.robot stays current; a Warning event is emitted only when the robot
 // condition transitions.
 func (r *OrganizationReconciler) robotFailed(ctx context.Context, logger logr.Logger, org *quayv1alpha1.Organization, err error) (ctrl.Result, error) {
+	return r.robotConditionFailed(ctx, logger, org, quayv1alpha1.ConditionRobotReady, err)
+}
+
+// robotsFailed is robotFailed for spec.robots, on the RobotsReady condition.
+func (r *OrganizationReconciler) robotsFailed(ctx context.Context, logger logr.Logger, org *quayv1alpha1.Organization, err error) (ctrl.Result, error) {
+	return r.robotConditionFailed(ctx, logger, org, quayv1alpha1.ConditionRobotsReady, err)
+}
+
+func (r *OrganizationReconciler) robotConditionFailed(ctx context.Context, logger logr.Logger, org *quayv1alpha1.Organization, conditionType string, err error) (ctrl.Result, error) {
 	reason, message := quayv1alpha1.ReasonRobotError, err.Error()
 	var nr *robotNotReady
 	if errors.As(err, &nr) {
@@ -618,11 +654,11 @@ func (r *OrganizationReconciler) robotFailed(ctx context.Context, logger logr.Lo
 	} else if !isRobotOutcome(err) {
 		message = "robot: " + message
 	}
-	changed := setCondition(&org.Status.Conditions, quayv1alpha1.ConditionRobotReady, string(metav1.ConditionFalse), reason, message, org.Generation)
+	changed := setCondition(&org.Status.Conditions, conditionType, string(metav1.ConditionFalse), reason, message, org.Generation)
 	markNotReady(&org.Status.Conditions, reason, message, org.Generation)
 	if changed {
 		r.Recorder.Event(org, corev1.EventTypeWarning, reason, message)
-		logger.Info("Organization robot not ready", "name", org.Spec.Name, "reason", reason)
+		logger.Info("Organization robot not ready", "name", org.Spec.Name, "condition", conditionType, "reason", reason)
 	}
 	if statusErr := r.updateStatus(ctx, org); statusErr != nil {
 		if nr != nil {

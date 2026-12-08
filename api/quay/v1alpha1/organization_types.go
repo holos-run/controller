@@ -204,10 +204,179 @@ type RobotStatus struct {
 	TokenRevocationPending bool `json:"tokenRevocationPending,omitempty"`
 }
 
+// RobotSecretFormat is the form a robot's credential is delivered in. Each
+// form is the Secret a kind of reader takes.
+//
+//   - DockerConfigJSON — a kubernetes.io/dockerconfigjson Secret, for a
+//     container runtime, an image pull Secret or a registry client.
+//   - ArgoCD — an Argo CD credential template, for Argo CD's OCI sources.
+//   - Kargo — a Kargo image credential, for a Kargo Warehouse.
+//
+// +kubebuilder:validation:Enum=DockerConfigJSON;ArgoCD;Kargo
+type RobotSecretFormat string
+
+const (
+	// RobotSecretFormatDockerConfigJSON delivers a kubernetes.io/dockerconfigjson
+	// Secret.
+	RobotSecretFormatDockerConfigJSON RobotSecretFormat = "DockerConfigJSON"
+	// RobotSecretFormatArgoCD delivers an Argo CD repo-creds Secret of type oci.
+	RobotSecretFormatArgoCD RobotSecretFormat = "ArgoCD"
+	// RobotSecretFormatKargo delivers a Kargo image credential Secret.
+	RobotSecretFormatKargo RobotSecretFormat = "Kargo"
+)
+
+// RobotSecret names one Secret a spec.robots robot's credential is delivered
+// to, and the form it is delivered in.
+type RobotSecret struct {
+	// Namespace is the namespace of the Secret. It is required and has no
+	// default, even when it is the Organization's own namespace.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Namespace string `json:"namespace"`
+
+	// Name is the name of the Secret. It is required and has no default.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	Name string `json:"name"`
+
+	// Format is the form of the Secret. It defaults to DockerConfigJSON. In
+	// every form the controller marks the Secret with the annotations
+	// quay.holos.run/robot-owner, as for spec.robot, quay.holos.run/robot, the
+	// robot's username, and quay.holos.run/token-fingerprint, which is
+	// "sha256:" and the hex SHA-256 of the token and changes whenever the token
+	// is regenerated; status.robots[].tokenFingerprint carries the same value.
+	//
+	//   - DockerConfigJSON: type kubernetes.io/dockerconfigjson with the keys
+	//     .dockerconfigjson, registry, username and token, the same Secret
+	//     spec.robot delivers.
+	//   - ArgoCD: type Opaque, labeled argocd.argoproj.io/secret-type:
+	//     repo-creds, with the keys type ("oci"), url
+	//     ("oci://<registry>/<organization>/"), username and password. Argo CD
+	//     uses a repo-creds Secret as the credential of every source whose URL
+	//     starts with its url, so the one Secret covers every repository in the
+	//     organization, those created later included; the trailing slash keeps
+	//     it from covering another organization whose name starts with this one.
+	//     The Secret has to be in Argo CD's namespace.
+	//   - Kargo: type Opaque, labeled kargo.akuity.io/cred-type: image, with
+	//     the keys repoURL ("^<registry>/<organization>/" with the registry's
+	//     dots escaped), repoURLIsRegex ("true"), username and password, which
+	//     match every image in the organization. The Secret has to be in the
+	//     Kargo Project's namespace.
+	//
+	// +optional
+	// +kubebuilder:default=DockerConfigJSON
+	Format RobotSecretFormat `json:"format,omitempty"`
+}
+
+// OrganizationRobot declares one of several Quay robot accounts the
+// controller creates in the organization, grants a role on every repository
+// in it, and delivers to one or more Secrets.
+type OrganizationRobot struct {
+	// Name is the robot's short name, unique within spec.robots and different
+	// from spec.robot.name. Quay names the robot "<organization>+<name>". It is
+	// required, with the same rules as spec.robot.name. Renaming a robot
+	// creates the new one and deletes the old one. A robot moved between
+	// spec.robot and spec.robots under the same name is kept, and its token is
+	// regenerated only when a Secret it was delivered to is withdrawn.
+	//
+	// +kubebuilder:validation:MinLength=2
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9_]+$`
+	Name string `json:"name"`
+
+	// Role is the repository role the robot holds on every repository in the
+	// organization, those that exist now and, through an organization default
+	// permission delegating to the robot, those created later. It is required
+	// with no default: read grants pull only, write grants pull and push.
+	Role RepositoryRole `json:"role"`
+
+	// Secrets lists the Secrets the robot's credential is delivered to, each
+	// in its own form. It is required with at least one entry; a Secret is
+	// named by namespace and name, at most once across spec.robot and
+	// spec.robots. Each Secret is written only when a security.holos.run
+	// ReferenceGrant in its namespace has a from entry {group: quay.holos.run,
+	// kind: Organization, namespace: <this Organization's namespace>} and a to
+	// entry {group: "", kind: Secret, name: <the Secret's name>}, as for
+	// spec.robot.secretRef. A Secret without the grant sets RobotsReady False
+	// with reason RobotSecretNotGranted while the robot's other Secrets are
+	// still delivered. When a Secret the controller wrote is withdrawn, because
+	// its entry, its robot or its grant went away, the Secret is deleted
+	// before any call to Quay and, when the robot stays, the robot's token is
+	// regenerated and its other Secrets rewritten with the new one.
+	//
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=namespace
+	// +listMapKey=name
+	Secrets []RobotSecret `json:"secrets"`
+}
+
+// RobotSecretStatus records one Secret a spec.robots robot's credential is,
+// or is to be, delivered to.
+type RobotSecretStatus struct {
+	// Namespace is the namespace of the Secret.
+	Namespace string `json:"namespace"`
+
+	// Name is the name of the Secret.
+	Name string `json:"name"`
+
+	// Format is the form the Secret was written in.
+	Format RobotSecretFormat `json:"format"`
+
+	// Delivered reports that the robot's current token was written to the
+	// Secret. It is omitted until the first delivery.
+	//
+	// +optional
+	Delivered bool `json:"delivered,omitempty"`
+}
+
+// OrganizationRobotStatus records a robot the controller manages for
+// spec.robots and the Secrets it delivered, so a later change to spec.robots
+// cleans up the previous ones.
+type OrganizationRobotStatus struct {
+	// Name is the robot's full username, "<organization>+<name>".
+	Name string `json:"name"`
+
+	// Secrets are the Secrets the robot's credential is, or is to be,
+	// delivered to. They are recorded before the robot is created or a Secret
+	// written.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=namespace
+	// +listMapKey=name
+	Secrets []RobotSecretStatus `json:"secrets,omitempty"`
+
+	// TokenFingerprint is "sha256:" and the hex SHA-256 of the robot's token
+	// as last delivered, the value of the quay.holos.run/token-fingerprint
+	// annotation on each Secret. It changes whenever the token is
+	// regenerated, so a copy of the credential elsewhere can be checked
+	// against it without reading the token. It is omitted until the first
+	// delivery.
+	//
+	// +optional
+	TokenFingerprint string `json:"tokenFingerprint,omitempty"`
+
+	// TokenRevocationPending reports that a delivered Secret was withdrawn and
+	// the robot's token has not yet been regenerated in Quay, as for
+	// status.robot.tokenRevocationPending. It is omitted when nothing is
+	// pending.
+	//
+	// +optional
+	TokenRevocationPending bool `json:"tokenRevocationPending,omitempty"`
+}
+
 // OrganizationSpec describes the Quay organization the platform controller
 // creates, adopts, and keeps in sync. Repositories are declared separately with
 // Repository resources. The only authentication input is credentialsSecretRef,
 // which points at a runtime Secret read by the controller.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.robot) || !has(self.robots) || self.robots.all(r, r.name != self.robot.name)",message="a spec.robots name must differ from spec.robot.name"
 type OrganizationSpec struct {
 	// Name is the Quay organization name to create or adopt. It is required,
 	// immutable, must be between 2 and 255 characters, and has no default;
@@ -285,14 +454,29 @@ type OrganizationSpec struct {
 	//
 	// +optional
 	Robot *Robot `json:"robot,omitempty"`
+
+	// Robots declares several Quay robot accounts the controller creates in
+	// this organization, each with its own role on every repository and its
+	// credential delivered to the Secrets it lists, in the forms they list. It
+	// is keyed by name. When omitted or empty, the controller manages no such
+	// robots and removes the ones it created earlier, along with their
+	// Secrets. spec.robot and spec.robots may be set together; their names
+	// must differ.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=16
+	Robots []OrganizationRobot `json:"robots,omitempty"`
 }
 
 // OrganizationStatus reports what the controller most recently observed and
 // changed in Quay for an Organization.
 type OrganizationStatus struct {
 	// Conditions are the current Accepted, Programmed, and Ready observations for
-	// the organization, plus RobotReady while spec.robot is set. They are
-	// omitted until the controller has reconciled the resource.
+	// the organization, plus RobotReady while spec.robot is set and
+	// RobotsReady while spec.robots is set. They are omitted until the
+	// controller has reconciled the resource.
 	//
 	// +optional
 	// +listType=map
@@ -329,6 +513,15 @@ type OrganizationStatus struct {
 	//
 	// +optional
 	Robot *RobotStatus `json:"robot,omitempty"`
+
+	// Robots records the robots and Secrets the controller manages for
+	// spec.robots, keyed by the robot's full username. It is omitted when no
+	// such robot has been recorded.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	Robots []OrganizationRobotStatus `json:"robots,omitempty"`
 
 	// LastValidatedTime is the last time the controller successfully read Quay and
 	// confirmed or restored the declared organization state. It is omitted until

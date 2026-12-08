@@ -224,11 +224,24 @@ func (r *OrganizationReconciler) reconcileRobot(ctx context.Context, qc OrgClien
 		}
 	}
 	if prev != nil && (desired == nil || prev.Name != username) {
-		// Deleting the robot revokes its token too.
-		m, err := r.deleteRobot(ctx, qc, org, prev.Name)
-		mutation = mutation.or(m)
-		if err != nil {
-			return mutation, &robotError{err: err}
+		if specRobotsHas(org, prev.Name) {
+			// Handed over to spec.robots, which manages the robot from here;
+			// a token whose Secret was withdrawn is still regenerated.
+			if prev.TokenRevocationPending {
+				m, err := r.revokeRobotToken(ctx, qc, org, prev.Name)
+				mutation = mutation.or(m)
+				if err != nil {
+					return mutation, &robotError{err: err}
+				}
+				prev.TokenRevocationPending = false
+			}
+		} else {
+			// Deleting the robot revokes its token too.
+			m, err := r.deleteRobot(ctx, qc, org, prev.Name)
+			mutation = mutation.or(m)
+			if err != nil {
+				return mutation, &robotError{err: err}
+			}
 		}
 		prev = nil
 	} else if prev != nil && prev.TokenRevocationPending {
@@ -363,15 +376,22 @@ func (r *OrganizationReconciler) persistStatus(ctx context.Context, org *quayv1a
 // failed before the robot was checked, so it does not report a stale True.
 // It reports whether the condition changed.
 func markRobotUnknown(org *quayv1alpha1.Organization) bool {
-	if org.Spec.Robot == nil {
-		return false
+	changed := false
+	if org.Spec.Robot != nil {
+		changed = markConditionUnknown(org, quayv1alpha1.ConditionRobotReady, "the robot was not checked because the organization did not reconcile")
 	}
-	c := meta.FindStatusCondition(org.Status.Conditions, quayv1alpha1.ConditionRobotReady)
+	if len(org.Spec.Robots) > 0 {
+		changed = markConditionUnknown(org, quayv1alpha1.ConditionRobotsReady, "the robots were not checked because the organization did not reconcile") || changed
+	}
+	return changed
+}
+
+func markConditionUnknown(org *quayv1alpha1.Organization, conditionType, message string) bool {
+	c := meta.FindStatusCondition(org.Status.Conditions, conditionType)
 	if c == nil || c.Status != metav1.ConditionTrue {
 		return false
 	}
-	return setCondition(&org.Status.Conditions, quayv1alpha1.ConditionRobotReady, string(metav1.ConditionUnknown), quayv1alpha1.ReasonOrganizationNotReady,
-		"the robot was not checked because the organization did not reconcile", org.Generation)
+	return setCondition(&org.Status.Conditions, conditionType, string(metav1.ConditionUnknown), quayv1alpha1.ReasonOrganizationNotReady, message, org.Generation)
 }
 
 // robotSecretGranted reports whether a ReferenceGrant in the Secret's
@@ -646,11 +666,10 @@ func secretDataEqual(a, b map[string][]byte) bool {
 	return true
 }
 
-// writeRobotSecret creates the Secret, or updates the one this Organization
-// owns when its content differs: a robot created again, or a regenerated
-// token, rewrites it. existing is the Secret as read before the Quay work; an
-// update is conditioned on its resourceVersion, so a Secret changed in between
-// fails the write and the next reconcile re-checks ownership.
+// writeRobotSecret creates the spec.robot Secret, or updates the one this
+// Organization owns when its content differs: a robot created again, or a
+// regenerated token, rewrites it. existing is the Secret as read before the
+// Quay work.
 func (r *OrganizationReconciler) writeRobotSecret(ctx context.Context, org *quayv1alpha1.Organization, ref quayv1alpha1.RobotSecretReference, existing *corev1.Secret, username, token string) error {
 	registry := registryHostFrom(ctx)
 	if registry == "" {
@@ -660,16 +679,39 @@ func (r *OrganizationReconciler) writeRobotSecret(ctx context.Context, org *quay
 	if err != nil {
 		return err
 	}
+	return r.writeOwnedSecret(ctx, org, ref, existing, ownedSecret{
+		Type:        corev1.SecretTypeDockerConfigJson,
+		Labels:      map[string]string{robotSecretLabel: "true"},
+		Annotations: map[string]string{robotOwnerAnnotation: robotOwnerValue(org)},
+		Data:        data,
+	}, username)
+}
+
+// ownedSecret is the content the controller writes to a robot Secret.
+type ownedSecret struct {
+	Type        corev1.SecretType
+	Labels      map[string]string
+	Annotations map[string]string
+	Data        map[string][]byte
+}
+
+// writeOwnedSecret creates the Secret at ref with the desired content, or
+// updates the one this Organization owns when its data, labels or annotations
+// differ. An update is conditioned on existing's resourceVersion, so a Secret
+// changed in between fails the write and the next reconcile re-checks
+// ownership. A Secret of another type is deleted, since a Secret's type is
+// immutable, and created afresh on the next reconcile.
+func (r *OrganizationReconciler) writeOwnedSecret(ctx context.Context, org *quayv1alpha1.Organization, ref quayv1alpha1.RobotSecretReference, existing *corev1.Secret, desired ownedSecret, username string) error {
 	if existing == nil {
 		secret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace:   ref.Namespace,
 				Name:        ref.Name,
-				Labels:      map[string]string{robotSecretLabel: "true"},
-				Annotations: map[string]string{robotOwnerAnnotation: robotOwnerValue(org)},
+				Labels:      desired.Labels,
+				Annotations: desired.Annotations,
 			},
-			Type: corev1.SecretTypeDockerConfigJson,
-			Data: data,
+			Type: desired.Type,
+			Data: desired.Data,
 		}
 		if err := r.Create(ctx, secret); err != nil {
 			if apierrors.IsAlreadyExists(err) {
@@ -686,30 +728,48 @@ func (r *OrganizationReconciler) writeRobotSecret(ctx context.Context, org *quay
 			message: fmt.Sprintf("Secret %s/%s exists and was not written for this Organization; refusing to overwrite it", ref.Namespace, ref.Name),
 		}
 	}
-	if existing.Type != corev1.SecretTypeDockerConfigJson {
+	if existing.Type != desired.Type {
 		// A Secret's type is immutable: replace it, conditioned on the object
 		// read, then let the next reconcile create it afresh.
 		uid, rv := existing.UID, existing.ResourceVersion
 		if err := r.Delete(ctx, existing, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("replacing robot Secret %s/%s of type %s: %w", ref.Namespace, ref.Name, existing.Type, err)
 		}
-		return fmt.Errorf("robot Secret %s/%s had type %s; deleted it to recreate it as %s", ref.Namespace, ref.Name, existing.Type, corev1.SecretTypeDockerConfigJson)
+		return fmt.Errorf("robot Secret %s/%s had type %s; deleted it to recreate it as %s", ref.Namespace, ref.Name, existing.Type, desired.Type)
 	}
-	if secretDataEqual(existing.Data, data) && existing.Labels[robotSecretLabel] == "true" {
+	if secretDataEqual(existing.Data, desired.Data) && mapHas(existing.Labels, desired.Labels) && mapHas(existing.Annotations, desired.Annotations) {
 		return nil
 	}
 	updated := existing.DeepCopy()
-	updated.Data = data
+	updated.Data = desired.Data
 	updated.StringData = nil
 	if updated.Labels == nil {
 		updated.Labels = map[string]string{}
 	}
-	updated.Labels[robotSecretLabel] = "true"
+	for k, v := range desired.Labels {
+		updated.Labels[k] = v
+	}
+	if updated.Annotations == nil {
+		updated.Annotations = map[string]string{}
+	}
+	for k, v := range desired.Annotations {
+		updated.Annotations[k] = v
+	}
 	if err := r.Update(ctx, updated); err != nil {
 		return fmt.Errorf("updating robot Secret %s/%s: %w", ref.Namespace, ref.Name, err)
 	}
 	log.FromContext(ctx).Info("updated robot Secret", "secret", ref.Namespace+"/"+ref.Name, "robot", username)
 	return nil
+}
+
+// mapHas reports whether every key of want is in have with the same value.
+func mapHas(have, want map[string]string) bool {
+	for k, v := range want {
+		if w, ok := have[k]; !ok || w != v {
+			return false
+		}
+	}
+	return true
 }
 
 // cleanupRobotSecretsOnDelete runs first in the finalizer, before any Quay
@@ -746,7 +806,7 @@ func robotSecretRefs(org *quayv1alpha1.Organization) []quayv1alpha1.RobotSecretR
 	if org.Spec.Robot != nil && (len(refs) == 0 || refs[0] != org.Spec.Robot.SecretRef) {
 		refs = append(refs, org.Spec.Robot.SecretRef)
 	}
-	return refs
+	return append(refs, robotsSecretRefs(org)...)
 }
 
 func robotUsernames(org *quayv1alpha1.Organization) []string {
@@ -760,7 +820,7 @@ func robotUsernames(org *quayv1alpha1.Organization) []string {
 			names = append(names, name)
 		}
 	}
-	return names
+	return append(names, robotsUsernames(org)...)
 }
 
 // organizationsForRobotSecret maps a Secret event to the Organizations whose

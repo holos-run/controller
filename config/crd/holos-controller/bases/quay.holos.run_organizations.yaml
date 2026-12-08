@@ -231,6 +231,131 @@ spec:
                 - role
                 - secretRef
                 type: object
+              robots:
+                description: |-
+                  Robots declares several Quay robot accounts the controller creates in
+                  this organization, each with its own role on every repository and its
+                  credential delivered to the Secrets it lists, in the forms they list. It
+                  is keyed by name. When omitted or empty, the controller manages no such
+                  robots and removes the ones it created earlier, along with their
+                  Secrets. spec.robot and spec.robots may be set together; their names
+                  must differ.
+                items:
+                  description: |-
+                    OrganizationRobot declares one of several Quay robot accounts the
+                    controller creates in the organization, grants a role on every repository
+                    in it, and delivers to one or more Secrets.
+                  properties:
+                    name:
+                      description: |-
+                        Name is the robot's short name, unique within spec.robots and different
+                        from spec.robot.name. Quay names the robot "<organization>+<name>". It is
+                        required, with the same rules as spec.robot.name. Renaming a robot
+                        creates the new one and deletes the old one. A robot moved between
+                        spec.robot and spec.robots under the same name is kept, and its token is
+                        regenerated only when a Secret it was delivered to is withdrawn.
+                      maxLength: 64
+                      minLength: 2
+                      pattern: ^[a-z][a-z0-9_]+$
+                      type: string
+                    role:
+                      description: |-
+                        Role is the repository role the robot holds on every repository in the
+                        organization, those that exist now and, through an organization default
+                        permission delegating to the robot, those created later. It is required
+                        with no default: read grants pull only, write grants pull and push.
+                      enum:
+                      - read
+                      - write
+                      - admin
+                      type: string
+                    secrets:
+                      description: |-
+                        Secrets lists the Secrets the robot's credential is delivered to, each
+                        in its own form. It is required with at least one entry; a Secret is
+                        named by namespace and name, at most once across spec.robot and
+                        spec.robots. Each Secret is written only when a security.holos.run
+                        ReferenceGrant in its namespace has a from entry {group: quay.holos.run,
+                        kind: Organization, namespace: <this Organization's namespace>} and a to
+                        entry {group: "", kind: Secret, name: <the Secret's name>}, as for
+                        spec.robot.secretRef. A Secret without the grant sets RobotsReady False
+                        with reason RobotSecretNotGranted while the robot's other Secrets are
+                        still delivered. When a Secret the controller wrote is withdrawn, because
+                        its entry, its robot or its grant went away, the Secret is deleted
+                        before any call to Quay and, when the robot stays, the robot's token is
+                        regenerated and its other Secrets rewritten with the new one.
+                      items:
+                        description: |-
+                          RobotSecret names one Secret a spec.robots robot's credential is delivered
+                          to, and the form it is delivered in.
+                        properties:
+                          format:
+                            default: DockerConfigJSON
+                            description: |-
+                              Format is the form of the Secret. It defaults to DockerConfigJSON. In
+                              every form the controller marks the Secret with the annotations
+                              quay.holos.run/robot-owner, as for spec.robot, quay.holos.run/robot, the
+                              robot's username, and quay.holos.run/token-fingerprint, which is
+                              "sha256:" and the hex SHA-256 of the token and changes whenever the token
+                              is regenerated; status.robots[].tokenFingerprint carries the same value.
+
+                                - DockerConfigJSON: type kubernetes.io/dockerconfigjson with the keys
+                                  .dockerconfigjson, registry, username and token, the same Secret
+                                  spec.robot delivers.
+                                - ArgoCD: type Opaque, labeled argocd.argoproj.io/secret-type:
+                                  repo-creds, with the keys type ("oci"), url
+                                  ("oci://<registry>/<organization>/"), username and password. Argo CD
+                                  uses a repo-creds Secret as the credential of every source whose URL
+                                  starts with its url, so the one Secret covers every repository in the
+                                  organization, those created later included; the trailing slash keeps
+                                  it from covering another organization whose name starts with this one.
+                                  The Secret has to be in Argo CD's namespace.
+                                - Kargo: type Opaque, labeled kargo.akuity.io/cred-type: image, with
+                                  the keys repoURL ("^<registry>/<organization>/" with the registry's
+                                  dots escaped), repoURLIsRegex ("true"), username and password, which
+                                  match every image in the organization. The Secret has to be in the
+                                  Kargo Project's namespace.
+                            enum:
+                            - DockerConfigJSON
+                            - ArgoCD
+                            - Kargo
+                            type: string
+                          name:
+                            description: Name is the name of the Secret. It is required
+                              and has no default.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                            type: string
+                          namespace:
+                            description: |-
+                              Namespace is the namespace of the Secret. It is required and has no
+                              default, even when it is the Organization's own namespace.
+                            maxLength: 63
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                        required:
+                        - name
+                        - namespace
+                        type: object
+                      maxItems: 16
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - namespace
+                      - name
+                      x-kubernetes-list-type: map
+                  required:
+                  - name
+                  - role
+                  - secrets
+                  type: object
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               syncedTeams:
                 description: |-
                   SyncedTeams is the set of Quay teams the controller manages for this
@@ -304,6 +429,10 @@ spec:
             - email
             - name
             type: object
+            x-kubernetes-validations:
+            - message: a spec.robots name must differ from spec.robot.name
+              rule: '!has(self.robot) || !has(self.robots) || self.robots.all(r, r.name
+                != self.robot.name)'
           status:
             description: |-
               OrganizationStatus reports what the controller most recently observed and
@@ -312,8 +441,9 @@ spec:
               conditions:
                 description: |-
                   Conditions are the current Accepted, Programmed, and Ready observations for
-                  the organization, plus RobotReady while spec.robot is set. They are
-                  omitted until the controller has reconciled the resource.
+                  the organization, plus RobotReady while spec.robot is set and
+                  RobotsReady while spec.robots is set. They are omitted until the
+                  controller has reconciled the resource.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -476,6 +606,82 @@ spec:
                 - name
                 - secretRef
                 type: object
+              robots:
+                description: |-
+                  Robots records the robots and Secrets the controller manages for
+                  spec.robots, keyed by the robot's full username. It is omitted when no
+                  such robot has been recorded.
+                items:
+                  description: |-
+                    OrganizationRobotStatus records a robot the controller manages for
+                    spec.robots and the Secrets it delivered, so a later change to spec.robots
+                    cleans up the previous ones.
+                  properties:
+                    name:
+                      description: Name is the robot's full username, "<organization>+<name>".
+                      type: string
+                    secrets:
+                      description: |-
+                        Secrets are the Secrets the robot's credential is, or is to be,
+                        delivered to. They are recorded before the robot is created or a Secret
+                        written.
+                      items:
+                        description: |-
+                          RobotSecretStatus records one Secret a spec.robots robot's credential is,
+                          or is to be, delivered to.
+                        properties:
+                          delivered:
+                            description: |-
+                              Delivered reports that the robot's current token was written to the
+                              Secret. It is omitted until the first delivery.
+                            type: boolean
+                          format:
+                            description: Format is the form the Secret was written
+                              in.
+                            enum:
+                            - DockerConfigJSON
+                            - ArgoCD
+                            - Kargo
+                            type: string
+                          name:
+                            description: Name is the name of the Secret.
+                            type: string
+                          namespace:
+                            description: Namespace is the namespace of the Secret.
+                            type: string
+                        required:
+                        - format
+                        - name
+                        - namespace
+                        type: object
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - namespace
+                      - name
+                      x-kubernetes-list-type: map
+                    tokenFingerprint:
+                      description: |-
+                        TokenFingerprint is "sha256:" and the hex SHA-256 of the robot's token
+                        as last delivered, the value of the quay.holos.run/token-fingerprint
+                        annotation on each Secret. It changes whenever the token is
+                        regenerated, so a copy of the credential elsewhere can be checked
+                        against it without reading the token. It is omitted until the first
+                        delivery.
+                      type: string
+                    tokenRevocationPending:
+                      description: |-
+                        TokenRevocationPending reports that a delivered Secret was withdrawn and
+                        the robot's token has not yet been regenerated in Quay, as for
+                        status.robot.tokenRevocationPending. It is omitted when nothing is
+                        pending.
+                      type: boolean
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
             type: object
         type: object
     served: true
