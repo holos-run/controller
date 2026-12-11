@@ -27,7 +27,7 @@ reconcilers. Read the one for the directory you change.
 - `config/crd/holos-controller/bases` and `config/deploy/holos-controller/rbac`
   are generated; never edit them by hand.
 - `docs/`: the docs holos.run publishes at `/docs/controller/`, from the
-  latest release, under the [docsite contract](https://holos.run/docs/contract/).
+  latest release, under the [docsite contract](https://github.com/holos-run/holos.run/blob/main/docs/contract.md).
   `docs/_index.md` is written by hand. The CRD reference in `docs/api` is made
   from the CRDs by `go tool docsite crd`, the `go generate` line in
   `generate.go`, which `make manifests` runs; never edit it by hand. CI runs
