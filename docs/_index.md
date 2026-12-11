@@ -36,16 +36,16 @@ The [reference](api/_index.md) lists every field of each kind.
 
 | Kind | Group | What it manages |
 | --- | --- | --- |
-| [Instance](api/instances.md) | `keycloak.holos.run` | How to reach one Keycloak server and realm. The other `keycloak.holos.run` kinds refer to it. |
-| [Group](api/groups.md) | `keycloak.holos.run` | A Keycloak group, its client roles and its custodians. |
-| [GroupMembership](api/groupmemberships.md) | `keycloak.holos.run` | The users and service accounts in one group. |
-| [GroupAttribute](api/groupattributes.md) | `keycloak.holos.run` | One value in one attribute of a group, shared with other resources. |
-| [User](api/users.md) | `keycloak.holos.run` | A Keycloak user. |
-| [Client](api/clients.md) | `keycloak.holos.run` | A Keycloak OIDC client, its roles, mappers and secret. |
-| [Organization](api/organizations.md) | `quay.holos.run` | A Quay organization and its robot accounts. |
-| [Repository](api/repositories.md) | `quay.holos.run` | A Quay repository. |
-| [ReferenceGrant](api/referencegrants.md) | `security.holos.run` | Which namespaces may refer to resources in this one. |
-| [Atespace](api/atespaces.md) | `substrate.holos.run` | An atespace in Agent Substrate and its access policy. |
+| [Instance](api/v1alpha1/instances.md) | `keycloak.holos.run` | How to reach one Keycloak server and realm. The other `keycloak.holos.run` kinds refer to it. |
+| [Group](api/v1alpha1/groups.md) | `keycloak.holos.run` | A Keycloak group, its client roles and its custodians. |
+| [GroupMembership](api/v1alpha1/groupmemberships.md) | `keycloak.holos.run` | The users and service accounts in one group. |
+| [GroupAttribute](api/v1alpha1/groupattributes.md) | `keycloak.holos.run` | One value in one attribute of a group, shared with other resources. |
+| [User](api/v1alpha1/users.md) | `keycloak.holos.run` | A Keycloak user. |
+| [Client](api/v1alpha1/clients.md) | `keycloak.holos.run` | A Keycloak OIDC client, its roles, mappers and secret. |
+| [Organization](api/v1alpha1/organizations.md) | `quay.holos.run` | A Quay organization and its robot accounts. |
+| [Repository](api/v1alpha1/repositories.md) | `quay.holos.run` | A Quay repository. |
+| [ReferenceGrant](api/v1alpha1/referencegrants.md) | `security.holos.run` | Which namespaces may refer to resources in this one. |
+| [Atespace](api/v1alpha1/atespaces.md) | `substrate.holos.run` | An atespace in Agent Substrate and its access policy. |
 
 ## Credentials
 
