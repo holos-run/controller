@@ -26,6 +26,12 @@ reconcilers. Read the one for the directory you change.
   `internal/crdstatus`: a test of the generated CRDs' status shape.
 - `config/crd/holos-controller/bases` and `config/deploy/holos-controller/rbac`
   are generated; never edit them by hand.
+- `docs/`: the docs holos.run publishes at `/docs/controller/`, from the
+  latest release, under the [docsite contract](https://holos.run/docs/contract/).
+  `docs/_index.md` is written by hand. The CRD reference in `docs/api` is made
+  from the CRDs by `go tool docsite crd`, the `go generate` line in
+  `generate.go`, which `make manifests` runs; never edit it by hand. CI runs
+  `go tool docsite check docs`, which exits 1 on a page the site would refuse.
 
 ## Rules
 
