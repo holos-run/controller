@@ -85,6 +85,9 @@ type RepoClient interface {
 	// UpdateNotification updates an existing repo_push webhook notification by
 	// uuid to deliver to url, labeled title.
 	UpdateNotification(ctx context.Context, ns, repo, uuid, url, title string) error
+	// ResetNotificationFailures starts a notification by uuid that Quay stopped
+	// after repeated delivery failures.
+	ResetNotificationFailures(ctx context.Context, ns, repo, uuid string) error
 	// DeleteNotificationIfExists deletes the notification by uuid, treating an
 	// already-absent response as success (idempotent).
 	DeleteNotificationIfExists(ctx context.Context, ns, repo, uuid string) error
@@ -555,7 +558,8 @@ func isControllerWebhook(n quay.Notification) bool {
 // gated by the Repository's UID-bearing title and recorded UUID. During explicit
 // adoption, an exact URL match with the controller title prefix can be re-titled
 // to this Repository's UID-bearing title so an orphan-then-adopt transfer does
-// not create a duplicate webhook.
+// not create a duplicate webhook. A kept notification that Quay stopped after
+// repeated delivery failures is started again.
 func (r *RepositoryReconciler) ensureWebhook(ctx context.Context, qc RepoClient, repo *quayv1alpha1.Repository, ns, name, url string, repositoryPreviouslyReady bool) (quayMutation, error) {
 	mutation := quayMutation{}
 	notifications, err := qc.ListNotifications(ctx, ns, name)
@@ -566,9 +570,11 @@ func (r *RepositoryReconciler) ensureWebhook(ctx context.Context, qc RepoClient,
 
 	recordedUUID := repo.Status.WebhookNotificationUUID
 	keepUUID := ""
+	keepStopped := false
 	for _, n := range notifications {
 		if n.Config.URL == url && isManagedWebhook(repo, n) {
 			keepUUID = n.UUID
+			keepStopped = n.Stopped()
 			repo.Status.WebhookNotificationUUID = n.UUID
 			break
 		}
@@ -585,6 +591,7 @@ func (r *RepositoryReconciler) ensureWebhook(ctx context.Context, qc RepoClient,
 					return mutation, fmt.Errorf("claiming transferred Quay notification %s on %s/%s: %w", n.UUID, ns, name, updateErr)
 				}
 				keepUUID = n.UUID
+				keepStopped = n.Stopped()
 				repo.Status.WebhookNotificationUUID = n.UUID
 				mutation = mutation.or(quayMutation{Mutated: true, HealedDrift: repositoryPreviouslyReady})
 			}
@@ -606,6 +613,14 @@ func (r *RepositoryReconciler) ensureWebhook(ctx context.Context, qc RepoClient,
 		mutation = mutation.or(quayMutation{Mutated: true, HealedDrift: repositoryPreviouslyReady})
 	}
 	if keepUUID != "" {
+		if keepStopped {
+			resetErr := qc.ResetNotificationFailures(ctx, ns, name, keepUUID)
+			recordQuayAPI(opResetNotification, resetErr)
+			if resetErr != nil {
+				return mutation, fmt.Errorf("starting stopped Quay notification %s on %s/%s: %w", keepUUID, ns, name, resetErr)
+			}
+			mutation = mutation.or(quayMutation{Mutated: true, HealedDrift: repositoryPreviouslyReady})
+		}
 		return mutation, nil
 	}
 

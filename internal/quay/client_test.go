@@ -578,11 +578,20 @@ func TestUpdateNotification(t *testing.T) {
 	}
 }
 
+func TestResetNotificationFailures(t *testing.T) {
+	h := &recordingHandler{t: t, wantMethod: http.MethodPost, wantPath: "/api/v1/repository/acme/web/notification/abc-123", status: http.StatusNoContent}
+	c, _ := newTestClient(t, h)
+
+	if err := c.ResetNotificationFailures(t.Context(), "acme", "web", "abc-123"); err != nil {
+		t.Fatalf("ResetNotificationFailures: %v", err)
+	}
+}
+
 func TestListNotifications(t *testing.T) {
 	h := &recordingHandler{
 		t: t, wantMethod: http.MethodGet, wantPath: "/api/v1/repository/acme/web/notification/",
 		status:   http.StatusOK,
-		respBody: `{"notifications":[{"uuid":"u1","event":"repo_push","method":"webhook","config":{"url":"https://a"}},{"uuid":"u2","event":"repo_push","method":"webhook","config":{"url":"https://b"}}]}`,
+		respBody: `{"notifications":[{"uuid":"u1","event":"repo_push","method":"webhook","config":{"url":"https://a"},"number_of_failures":2},{"uuid":"u2","event":"repo_push","method":"webhook","config":{"url":"https://b"},"number_of_failures":3}]}`,
 	}
 	c, _ := newTestClient(t, h)
 
@@ -592,7 +601,10 @@ func TestListNotifications(t *testing.T) {
 	}
 	assertCommonRequest(t, h, false)
 	if len(list) != 2 || list[0].UUID != "u1" || list[1].Config.URL != "https://b" {
-		t.Errorf("decoded list = %+v", list)
+		t.Fatalf("decoded list = %+v", list)
+	}
+	if list[0].Stopped() || !list[1].Stopped() {
+		t.Errorf("Stopped() = %v, %v, want false at 2 failures and true at 3", list[0].Stopped(), list[1].Stopped())
 	}
 }
 
