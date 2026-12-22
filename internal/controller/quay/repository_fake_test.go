@@ -226,6 +226,23 @@ func (f *fakeRepoClient) UpdateNotification(ctx context.Context, ns, repo, uuid,
 	return nil
 }
 
+func (f *fakeRepoClient) ResetNotificationFailures(ctx context.Context, ns, repo, uuid string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("ResetNotificationFailures:" + repoKey(ns, repo) + ":" + uuid)
+	st, ok := f.repos[repoKey(ns, repo)]
+	if !ok {
+		return notFoundRepoError(ns, repo)
+	}
+	n, ok := st.notifications[uuid]
+	if !ok {
+		return notFoundError(uuid)
+	}
+	n.NumberOfFailures = 0
+	st.notifications[uuid] = n
+	return nil
+}
+
 func (f *fakeRepoClient) DeleteNotificationIfExists(ctx context.Context, ns, repo, uuid string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

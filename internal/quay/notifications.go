@@ -14,6 +14,12 @@ const (
 	EventRepoPush = "repo_push"
 	// MethodWebhook delivers a notification by POSTing to a webhook URL.
 	MethodWebhook = "webhook"
+	// maxNotificationFailures is the count of failed deliveries at which Quay
+	// stops a notification. Quay counts each try, retries included, sets the
+	// count back to zero on a delivery that succeeds, and queues nothing for a
+	// notification at the limit, so a stopped one never recovers by itself
+	// (Quay 3.17, data/model/notification.py, get_enabled_notification).
+	maxNotificationFailures = 3
 )
 
 // Notification is a Quay repository notification (webhook). Only the fields the
@@ -30,6 +36,15 @@ type Notification struct {
 	// Config holds method-specific configuration; for a webhook it carries the
 	// target url.
 	Config NotificationConfig `json:"config"`
+	// NumberOfFailures counts the deliveries that failed since the last one
+	// that succeeded.
+	NumberOfFailures int `json:"number_of_failures"`
+}
+
+// Stopped reports whether Quay has stopped delivering the notification after
+// repeated failures. ResetNotificationFailures starts it again.
+func (n Notification) Stopped() bool {
+	return n.NumberOfFailures >= maxNotificationFailures
 }
 
 // NotificationConfig is the webhook delivery configuration: the target URL the
@@ -82,6 +97,15 @@ func (c *Client) CreateNotification(ctx context.Context, ns, repo, url, title st
 func (c *Client) UpdateNotification(ctx context.Context, ns, repo, uuid, webhookURL, title string) error {
 	path := notificationsPath(ns, repo) + url.PathEscape(uuid)
 	return c.doJSON(ctx, http.MethodPut, path, newNotificationRequest(webhookURL, title), nil)
+}
+
+// ResetNotificationFailures sets the count of failed deliveries of the
+// notification identified by uuid on repository ns/repo back to zero, so Quay
+// delivers a stopped notification again, via
+// POST /api/v1/repository/{ns}/{repo}/notification/{uuid}.
+func (c *Client) ResetNotificationFailures(ctx context.Context, ns, repo, uuid string) error {
+	path := notificationsPath(ns, repo) + url.PathEscape(uuid)
+	return c.doJSON(ctx, http.MethodPost, path, nil, nil)
 }
 
 // ListNotifications returns all notifications configured on repository ns/repo

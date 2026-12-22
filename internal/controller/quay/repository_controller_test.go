@@ -974,6 +974,56 @@ func TestRepositoryWebhookDuplicateCleanupKeepsRecordedUUID(t *testing.T) {
 	}
 }
 
+func TestRepositoryStartsStoppedWebhook(t *testing.T) {
+	ctx := t.Context()
+	ns := makeNamespace(ctx, t)
+	if err := shared.k8sClient.Create(ctx, newCredentialSecret(ns, "holos-controller-quay-creds")); err != nil {
+		t.Fatalf("creating credential secret: %v", err)
+	}
+	makeReadyOrg(ctx, t, ns, "acme")
+	key := makeRepo(ctx, t, ns, "acme", "stoppedhook", repoOpts{
+		webhook: &quayv1alpha1.RepositoryWebhook{URL: ptr("https://kargo.example.test/webhook/stopped")},
+	})
+
+	fake := newFakeRepoClient()
+	r, _ := newRepoReconciler(fake, ns)
+	if err := reconcileRepoUntilStable(ctx, t, r, key); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	uuid := getRepo(ctx, t, key).Status.WebhookNotificationUUID
+	reset := "ResetNotificationFailures:acme/stoppedhook:" + uuid
+	setFailures := func(count int) {
+		n := fake.repos[repoKey("acme", "stoppedhook")].notifications[uuid]
+		n.NumberOfFailures = count
+		fake.repos[repoKey("acme", "stoppedhook")].notifications[uuid] = n
+	}
+
+	// Two failures: Quay still delivers, so the count is Quay's to keep.
+	setFailures(2)
+	if err := reconcileRepoUntilStable(ctx, t, r, key); err != nil {
+		t.Fatalf("reconcile at two failures: %v", err)
+	}
+	if fake.callsContain(reset) {
+		t.Fatal("a webhook Quay still delivers was reset")
+	}
+
+	// Three: Quay has stopped it.
+	setFailures(3)
+	if err := reconcileRepoUntilStable(ctx, t, r, key); err != nil {
+		t.Fatalf("reconcile at three failures: %v", err)
+	}
+	if !fake.callsContain(reset) {
+		t.Fatalf("expected the stopped webhook to be reset; calls were %v", fake.calls)
+	}
+	repo := getRepo(ctx, t, key)
+	if repo.Status.WebhookNotificationUUID != uuid {
+		t.Errorf("status.webhookNotificationUUID = %q, want the same webhook %q", repo.Status.WebhookNotificationUUID, uuid)
+	}
+	if repo.Status.LastDriftTime == nil {
+		t.Error("status.lastDriftTime is unset after a stopped webhook was started")
+	}
+}
+
 func TestRepositoryStampsWebhookDeleteBeforeFailedCreate(t *testing.T) {
 	ctx := t.Context()
 	ns := makeNamespace(ctx, t)
