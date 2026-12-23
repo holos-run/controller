@@ -145,6 +145,12 @@ type GroupMembershipSpec struct {
 	// untouched. When omitted, the controller removes managed memberships, matching
 	// Delete.
 	//
+	// A resource that is deleted after the ReferenceGrant for its instanceRef is
+	// gone is released without a cleanup, whatever the policy, so that it does
+	// not block the delete of its namespace. The controller names the members it
+	// left in a Warning event and in its log. Delete the resource before the
+	// grant to remove the memberships.
+	//
 	// +optional
 	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
 }
