@@ -417,6 +417,19 @@ func (r *MembershipReconciler) reconcileDelete(ctx context.Context, logger logr.
 		return r.removeFinalizer(ctx, membership)
 	}
 
+	// Without its ReferenceGrant the membership can never reach the Instance to
+	// clean up, and waiting for one strands it: the delete of a namespace whose
+	// grant went first would never finish. The grants are read from the API
+	// server, since a cached list that lags a new grant would leave the members
+	// behind for good.
+	granted, err := r.instanceGranted(ctx, r.APIReader, membership)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !granted {
+		return r.releaseWithoutGrant(ctx, logger, membership)
+	}
+
 	instance, result, err := r.resolveInstance(ctx, membership)
 	if instance == nil {
 		return result, err
@@ -487,26 +500,75 @@ func (r *MembershipReconciler) reconcileDelete(ctx context.Context, logger logr.
 	return r.removeFinalizer(ctx, membership)
 }
 
+// maxReleasedMembersInEvent bounds the members the event of releaseWithoutGrant
+// names; the log line names them all.
+const maxReleasedMembersInEvent = 10
+
+// releaseWithoutGrant drops the finalizer of a membership whose reference to its
+// Instance is no longer authorized, and removes nothing from Keycloak. It names
+// the members it leaves in a Warning event and in the log, since the API server
+// refuses a new event in a namespace that is being deleted.
+func (r *MembershipReconciler) releaseWithoutGrant(ctx context.Context, logger logr.Logger, membership *keycloakv1alpha1.GroupMembership) (ctrl.Result, error) {
+	var members []string
+	for _, m := range membership.Status.ManagedMembers {
+		members = append(members, m.Email)
+	}
+	for _, m := range membership.Status.ManagedServiceAccountMembers {
+		members = append(members, "service account of Client "+m.Client)
+	}
+	named := strings.Join(members, ", ")
+	if extra := len(members) - maxReleasedMembersInEvent; extra > 0 {
+		named = fmt.Sprintf("%s and %d more", strings.Join(members[:maxReleasedMembersInEvent], ", "), extra)
+	}
+	instance := defaultedInstanceNamespace(membership.Namespace, membership.Spec.InstanceRef) + "/" + membership.Spec.InstanceRef.Name
+	group := defaultedGroupRef(membership.Namespace, membership.Spec.GroupRef)
+
+	// Released only once the finalizer is gone, so a retry does not repeat the
+	// event.
+	result, err := r.removeFinalizer(ctx, membership)
+	if err != nil {
+		return result, err
+	}
+	r.Recorder.Event(membership, corev1.EventTypeWarning, ReasonReferenceNotGranted,
+		fmt.Sprintf("released GroupMembership %s/%s without removing its members from Keycloak: no security.holos.run ReferenceGrant authorizes its reference to Instance %s any more. If the Keycloak group %s of Group %s still exists, it keeps: %s",
+			membership.Namespace, membership.Name, instance, membership.Status.GroupID, group, named))
+	logger.Info("released GroupMembership without removing its members from Keycloak: its reference to the Instance is not granted",
+		"namespace", membership.Namespace, "name", membership.Name, "instance", instance,
+		"group", group, "groupID", membership.Status.GroupID, "members", members)
+	return result, nil
+}
+
+// instanceGranted reports whether the membership may refer to its Instance: the
+// Instance is in the membership's namespace, or a ReferenceGrant that reader
+// reads from the Instance's namespace allows it.
+func (r *MembershipReconciler) instanceGranted(ctx context.Context, reader client.Reader, membership *keycloakv1alpha1.GroupMembership) (bool, error) {
+	ref := membership.Spec.InstanceRef
+	namespace := defaultedInstanceNamespace(membership.Namespace, ref)
+	if namespace == membership.Namespace {
+		return true, nil
+	}
+	allowed, err := referencegrant.Allowed(ctx, reader,
+		referencegrant.FromRef{Group: keycloakv1alpha1.GroupVersion.Group, Kind: "GroupMembership", Namespace: membership.Namespace},
+		referencegrant.ToRef{Group: keycloakv1alpha1.GroupVersion.Group, Kind: "Instance", Namespace: namespace, Name: ref.Name},
+	)
+	if err != nil {
+		return false, fmt.Errorf("checking ReferenceGrant for Instance %s/%s: %w", namespace, ref.Name, err)
+	}
+	return allowed, nil
+}
+
 func (r *MembershipReconciler) resolveInstance(ctx context.Context, membership *keycloakv1alpha1.GroupMembership) (*keycloakv1alpha1.Instance, ctrl.Result, error) {
 	ref := membership.Spec.InstanceRef
-	instanceNamespace := ref.Namespace
-	if instanceNamespace == "" {
-		instanceNamespace = membership.Namespace
-	}
+	instanceNamespace := defaultedInstanceNamespace(membership.Namespace, ref)
 
-	if instanceNamespace != membership.Namespace {
-		allowed, err := referencegrant.Allowed(ctx, r.Client,
-			referencegrant.FromRef{Group: keycloakv1alpha1.GroupVersion.Group, Kind: "GroupMembership", Namespace: membership.Namespace},
-			referencegrant.ToRef{Group: keycloakv1alpha1.GroupVersion.Group, Kind: "Instance", Namespace: instanceNamespace, Name: ref.Name},
-		)
-		if err != nil {
-			return nil, ctrl.Result{}, fmt.Errorf("checking ReferenceGrant for Instance %s/%s: %w", instanceNamespace, ref.Name, err)
-		}
-		if !allowed {
-			message := fmt.Sprintf("cross-namespace reference to Instance %s/%s is not authorized by a security.holos.run ReferenceGrant", instanceNamespace, ref.Name)
-			result, rerr := r.notReady(ctx, membership, ReasonReferenceNotGranted, message)
-			return nil, result, rerr
-		}
+	granted, err := r.instanceGranted(ctx, r.Client, membership)
+	if err != nil {
+		return nil, ctrl.Result{}, err
+	}
+	if !granted {
+		message := fmt.Sprintf("cross-namespace reference to Instance %s/%s is not authorized by a security.holos.run ReferenceGrant", instanceNamespace, ref.Name)
+		result, rerr := r.notReady(ctx, membership, ReasonReferenceNotGranted, message)
+		return nil, result, rerr
 	}
 
 	instance := &keycloakv1alpha1.Instance{}

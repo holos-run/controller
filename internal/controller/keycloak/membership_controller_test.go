@@ -3,10 +3,14 @@ package keycloak
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -389,6 +393,155 @@ func TestMembershipDeletionPolicy(t *testing.T) {
 			t.Errorf("orphan with missing instance made Keycloak calls: %v", fake.calls)
 		}
 	})
+}
+
+// TestMembershipDeleteWithoutGrant covers a membership whose Instance is in
+// another namespace, as in a project's namespace whose ReferenceGrant is
+// deleted before the membership: its finalizer must not wait for the grant.
+func TestMembershipDeleteWithoutGrant(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const membershipNS = "kc-membership-nogrant-from"
+	const instanceNS = "kc-membership-nogrant-to"
+	const path = "projects/nogrant/roles/viewer"
+	makeNamespace(t, ctx, membershipNS)
+	makeNamespace(t, ctx, instanceNS)
+	createIgnoreExists(t, ctx, newCredentialSecret(instanceNS, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, instanceNS, "kc")
+	instanceRef := keycloakv1alpha1.InstanceReference{Name: "kc", Namespace: instanceNS}
+	readyGroup(t, ctx, membershipNS, "viewer", path, instanceRef)
+
+	newGrant := func() *securityv1alpha1.ReferenceGrant {
+		return &securityv1alpha1.ReferenceGrant{
+			ObjectMeta: metav1.ObjectMeta{Namespace: instanceNS, Name: "allow-membership"},
+			Spec: securityv1alpha1.ReferenceGrantSpec{
+				From: []securityv1alpha1.ReferenceGrantFrom{{
+					Group: keycloakv1alpha1.GroupVersion.Group, Kind: "GroupMembership", Namespace: membershipNS,
+				}},
+				To: []securityv1alpha1.ReferenceGrantTo{{Group: keycloakv1alpha1.GroupVersion.Group, Kind: "Instance"}},
+			},
+		}
+	}
+	// join creates a membership of count members and reconciles it to Ready.
+	join := func(t *testing.T, name string, count int) (*MembershipReconciler, *record.FakeRecorder, *fakeClient, client.ObjectKey) {
+		t.Helper()
+		createIgnoreExists(t, ctx, newGrant())
+		fake := newFakeClient(path)
+		m := &keycloakv1alpha1.GroupMembership{
+			ObjectMeta: metav1.ObjectMeta{Namespace: membershipNS, Name: name},
+			Spec: keycloakv1alpha1.GroupMembershipSpec{
+				InstanceRef: instanceRef,
+				GroupRef:    keycloakv1alpha1.GroupReference{Name: "viewer"},
+			},
+		}
+		for i := range count {
+			email := fmt.Sprintf("%s-%02d@example.com", name, i)
+			fake.seedUser(email)
+			m.Spec.Members = append(m.Spec.Members, keycloakv1alpha1.GroupMembershipMember{Email: email})
+		}
+		if err := shared.k8sClient.Create(ctx, m); err != nil {
+			t.Fatalf("create membership: %v", err)
+		}
+		r, recorder := newMembershipReconciler(fake, instanceNS)
+		key := client.ObjectKeyFromObject(m)
+		reconcileMembershipToSteady(t, ctx, r, key)
+		if got := len(getMembership(t, ctx, key).Status.ManagedMembers); got != count {
+			t.Fatalf("precondition: %d managed members, want %d", got, count)
+		}
+		for len(recorder.Events) > 0 {
+			<-recorder.Events
+		}
+		fake.resetCalls()
+		return r, recorder, fake, key
+	}
+	deleteAndReconcile := func(t *testing.T, r *MembershipReconciler, key client.ObjectKey) {
+		t.Helper()
+		if err := shared.k8sClient.Delete(ctx, getMembership(t, ctx, key)); err != nil {
+			t.Fatalf("delete membership: %v", err)
+		}
+		if _, err := reconcileMembership(ctx, r, key); err != nil {
+			t.Fatalf("reconcile delete: %v", err)
+		}
+		if err := shared.k8sClient.Get(ctx, key, &keycloakv1alpha1.GroupMembership{}); !apierrors.IsNotFound(err) {
+			t.Errorf("membership still exists after its delete was reconciled: err = %v", err)
+		}
+	}
+	deleteGrant := func(t *testing.T) {
+		t.Helper()
+		if err := shared.k8sClient.Delete(ctx, newGrant()); err != nil {
+			t.Fatalf("delete grant: %v", err)
+		}
+	}
+
+	t.Run("released when the grant is gone", func(t *testing.T) {
+		r, recorder, fake, key := join(t, "gone", 1)
+		groupID := getMembership(t, ctx, key).Status.GroupID
+		deleteGrant(t)
+		deleteAndReconcile(t, r, key)
+		if fake.callCount() != 0 {
+			t.Errorf("a reference that is not granted must not reach Keycloak; calls = %v", fake.calls)
+		}
+		if len(recorder.Events) != 1 {
+			t.Fatalf("got %d events, want 1", len(recorder.Events))
+		}
+		event := <-recorder.Events
+		for _, want := range []string{"Warning " + ReasonReferenceNotGranted, instanceNS + "/kc", membershipNS + "/viewer", groupID, "gone-00@example.com"} {
+			if !strings.Contains(event, want) {
+				t.Errorf("event %q does not name %q", event, want)
+			}
+		}
+	})
+
+	t.Run("the event names a bounded number of members", func(t *testing.T) {
+		r, recorder, _, key := join(t, "many", maxReleasedMembersInEvent+2)
+		deleteGrant(t)
+		deleteAndReconcile(t, r, key)
+		event := <-recorder.Events
+		if !strings.Contains(event, "many-09@example.com and 2 more") || strings.Contains(event, "many-10@") {
+			t.Errorf("event %q, want the first %d members and the count of the rest", event, maxReleasedMembersInEvent)
+		}
+	})
+
+	t.Run("a stale cache does not release a granted membership", func(t *testing.T) {
+		r, _, fake, key := join(t, "stale", 1)
+		r.Client = noGrantsClient{shared.k8sClient}
+		if err := shared.k8sClient.Delete(ctx, getMembership(t, ctx, key)); err != nil {
+			t.Fatalf("delete membership: %v", err)
+		}
+		if _, err := reconcileMembership(ctx, r, key); err != nil {
+			t.Fatalf("reconcile delete: %v", err)
+		}
+		if got := getMembership(t, ctx, key); len(got.Finalizers) != 1 {
+			t.Fatalf("finalizers = %v, want the membership kept until the cache has the grant", got.Finalizers)
+		}
+		r.Client = shared.k8sClient
+		if _, err := reconcileMembership(ctx, r, key); err != nil {
+			t.Fatalf("reconcile delete with a current cache: %v", err)
+		}
+		if len(fake.groupMembers) != 0 {
+			t.Errorf("group members = %v, want none", fake.groupMembers)
+		}
+	})
+
+	t.Run("released when the Keycloak group is gone", func(t *testing.T) {
+		r, recorder, fake, key := join(t, "nogroup", 1)
+		delete(fake.groups, normPath(path))
+		clear(fake.groupMembers)
+		deleteAndReconcile(t, r, key)
+		assertEvent(t, recorder, ReasonReleased)
+	})
+}
+
+// noGrantsClient is a client whose cache has no ReferenceGrant.
+type noGrantsClient struct{ client.Client }
+
+func (c noGrantsClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*securityv1alpha1.ReferenceGrantList); ok {
+		return nil
+	}
+	return c.Client.List(ctx, list, opts...)
 }
 
 func TestMembershipUnauthorizedPeerDoesNotBlockPrune(t *testing.T) {
